@@ -1,0 +1,463 @@
+import { useEffect, useRef, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import {
+  AlertTriangle,
+  ClipboardCheck,
+  Download,
+  Laptop,
+  Monitor,
+  Plus,
+  RefreshCw,
+  ShieldCheck,
+  Wifi,
+} from "lucide-react";
+
+interface DisplayInfo {
+  id: number;
+  name: string;
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  scale_factor: number;
+  is_primary: boolean;
+}
+
+interface PeerLayoutNode {
+  peer_id: string;
+  name: string;
+  os: "Windows" | "MacOS" | "Linux";
+  offset_x: number;
+  offset_y: number;
+  displays: DisplayInfo[];
+}
+
+interface DiscoveredPeer {
+  peer_id: string;
+  name: string;
+  os: "Windows" | "MacOS" | "Linux";
+  addr: string;
+  port: number;
+}
+
+interface PeerStatus {
+  peer_id: string;
+  name: string;
+  os: "Windows" | "MacOS" | "Linux";
+  connected: boolean;
+  rtt_ms: number | null;
+  addr: string | null;
+}
+
+interface AppSettings {
+  device_name: string;
+  swap_cmd_ctrl: boolean;
+  sync_clipboard: boolean;
+  corner_deadzone_px: number;
+  lock_to_current_screen: boolean;
+}
+
+interface UpdateInfo {
+  current_version: string;
+  latest_version: string;
+  has_update: boolean;
+  release_url: string;
+  asset_url: string | null;
+  release_notes: string | null;
+  message: string;
+}
+
+interface DashboardState {
+  self_id: string;
+  self_name: string;
+  self_os: "Windows" | "MacOS" | "Linux";
+  pin: string;
+  port: number;
+  has_permissions: boolean;
+  active_peer_id: string;
+  layout: {
+    nodes: PeerLayoutNode[];
+    corner_deadzone_px: number;
+  };
+  discovered: DiscoveredPeer[];
+  peers: PeerStatus[];
+  settings: AppSettings;
+}
+
+const CANVAS_SCALE = 0.14;
+
+export default function App() {
+  const [state, setState] = useState<DashboardState | null>(null);
+  const [manualAddr, setManualAddr] = useState("");
+  const [pairPin, setPairPin] = useState("");
+  const [pairStatus, setPairStatus] = useState<string | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
+  const [updateError, setUpdateError] = useState<string | null>(null);
+  const [dragging, setDragging] = useState<{
+    peerId: string;
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+  } | null>(null);
+
+  const canvasRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    invoke<DashboardState>("get_dashboard_state").then(setState).catch(console.error);
+    const unlisten = listen<DashboardState>("noborder://state", (e) => {
+      setState(e.payload);
+    });
+    return () => {
+      unlisten.then((fn) => fn());
+    };
+  }, []);
+
+  async function handlePair(addr: string) {
+    if (!addr || !pairPin) {
+      setPairStatus("Enter target IP:port and 6-digit PIN");
+      return;
+    }
+    setPairStatus("Connecting via QUIC + TLS 1.3...");
+    try {
+      await invoke("pair_peer", { addr, pin: pairPin });
+      setPairStatus("Paired!");
+      setPairPin("");
+      const fresh = await invoke<DashboardState>("get_dashboard_state");
+      setState(fresh);
+    } catch (err) {
+      setPairStatus(String(err));
+    }
+  }
+
+  async function handleRegenPin() {
+    const newPin = await invoke<string>("regenerate_pin");
+    setState((prev) => (prev ? { ...prev, pin: newPin } : prev));
+  }
+
+  async function handleToggleSetting(key: keyof AppSettings, value: boolean) {
+    if (!state) return;
+    const nextSettings = { ...state.settings, [key]: value };
+    const updated = await invoke<DashboardState>("update_settings", {
+      settings: nextSettings,
+    });
+    setState(updated);
+  }
+
+  async function handleCheckForUpdates() {
+    setCheckingUpdate(true);
+    setUpdateError(null);
+    try {
+      const info = await invoke<UpdateInfo>("check_for_updates");
+      setUpdateInfo(info);
+    } catch (err) {
+      setUpdateError(String(err));
+    } finally {
+      setCheckingUpdate(false);
+    }
+  }
+
+  async function handleOpenUpdate() {
+    if (!updateInfo) return;
+    const url = updateInfo.asset_url ?? updateInfo.release_url;
+    await invoke("open_update_url", { url });
+  }
+
+  function onPointerDownNode(e: React.PointerEvent, node: PeerLayoutNode) {
+    e.currentTarget.setPointerCapture(e.pointerId);
+    setDragging({
+      peerId: node.peer_id,
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: node.offset_x,
+      origY: node.offset_y,
+    });
+  }
+
+  function onPointerMoveNode(e: React.PointerEvent) {
+    if (!dragging || !state) return;
+    const dx = (e.clientX - dragging.startX) / CANVAS_SCALE;
+    const dy = (e.clientY - dragging.startY) / CANVAS_SCALE;
+    setState({
+      ...state,
+      layout: {
+        ...state.layout,
+        nodes: state.layout.nodes.map((n) =>
+          n.peer_id === dragging.peerId
+            ? { ...n, offset_x: dragging.origX + dx, offset_y: dragging.origY + dy }
+            : n
+        ),
+      },
+    });
+  }
+
+  async function onPointerUpNode() {
+    if (!dragging || !state) return;
+    const node = state.layout.nodes.find((n) => n.peer_id === dragging.peerId);
+    setDragging(null);
+    if (node) {
+      const updated = await invoke<DashboardState>("move_layout_node", {
+        peerId: node.peer_id,
+        offsetX: Math.round(node.offset_x),
+        offsetY: Math.round(node.offset_y),
+      });
+      setState(updated);
+    }
+  }
+
+  if (!state) {
+    return (
+      <div style={{ padding: 32, color: "#9ca3af" }}>
+        Starting NoBorder QUIC Engine...
+      </div>
+    );
+  }
+
+  return (
+    <div className="app-shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <div className="brand-title">
+            <Monitor size={18} color="#38bdf8" />
+            <span>NoBorder</span>
+          </div>
+          <span className="badge">{state.self_os}</span>
+        </div>
+
+        <div className="card">
+          <div className="card-title">
+            <span>This Machine PIN</span>
+            <ShieldCheck size={14} color="#34d399" />
+          </div>
+          <div className="pin-box">
+            <span className="pin-digits">{state.pin}</span>
+            <button className="btn" onClick={handleRegenPin} title="New PIN">
+              <RefreshCw size={13} />
+            </button>
+          </div>
+          <div className="peer-sub">
+            Listening on QUIC UDP :{state.port} · TLS 1.3
+          </div>
+        </div>
+
+        <div className="card">
+          <div className="card-title">
+            <span>Pair Device</span>
+            <Wifi size={14} />
+          </div>
+          <input
+            className="input-inline"
+            placeholder="6-digit PIN from target machine"
+            value={pairPin}
+            onChange={(e) => setPairPin(e.target.value)}
+            maxLength={6}
+          />
+          {state.discovered.length > 0 && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              {state.discovered.map((d) => (
+                <div key={d.peer_id} className="peer-row">
+                  <div className="peer-meta">
+                    <span className="peer-name">{d.name}</span>
+                    <span className="peer-sub">
+                      {d.os} · {d.addr}:{d.port}
+                    </span>
+                  </div>
+                  <button
+                    className="btn btn-primary"
+                    onClick={() => handlePair(`${d.addr}:${d.port}`)}
+                  >
+                    Pair
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+          <div style={{ display: "flex", gap: 6 }}>
+            <input
+              className="input-inline"
+              placeholder="Manual IP:29483"
+              value={manualAddr}
+              onChange={(e) => setManualAddr(e.target.value)}
+            />
+            <button className="btn" onClick={() => handlePair(manualAddr)}>
+              <Plus size={14} />
+            </button>
+          </div>
+          {pairStatus && <div className="peer-sub">{pairStatus}</div>}
+        </div>
+
+        <div className="card">
+          <div className="card-title">
+            <span>Connected Peers ({state.peers.length})</span>
+          </div>
+          {state.peers.length === 0 ? (
+            <div className="peer-sub">No peers connected yet.</div>
+          ) : (
+            state.peers.map((p) => (
+              <div
+                key={p.peer_id}
+                className={`peer-row ${p.connected ? "connected" : ""}`}
+              >
+                <div className="peer-meta">
+                  <span className="peer-name">{p.name}</span>
+                  <span className="peer-sub">
+                    {p.os} · {p.connected ? "Online" : "Offline"}
+                    {p.rtt_ms != null ? ` · ${p.rtt_ms.toFixed(1)} ms` : ""}
+                  </span>
+                </div>
+              </div>
+            ))
+          )}
+        </div>
+
+        <div className="card">
+          <div className="card-title">
+            <span>Cross-OS & Sync</span>
+            <ClipboardCheck size={14} />
+          </div>
+          <label className="toggle-row">
+            <span>Swap Ctrl ↔ Cmd (Win/Mac)</span>
+            <input
+              type="checkbox"
+              checked={state.settings.swap_cmd_ctrl}
+              onChange={(e) =>
+                handleToggleSetting("swap_cmd_ctrl", e.target.checked)
+              }
+            />
+          </label>
+          <label className="toggle-row">
+            <span>Clipboard Sync (Text & Img)</span>
+            <input
+              type="checkbox"
+              checked={state.settings.sync_clipboard}
+              onChange={(e) =>
+                handleToggleSetting("sync_clipboard", e.target.checked)
+              }
+            />
+          </label>
+          <label className="toggle-row">
+            <span>Lock to Current Screen</span>
+            <input
+              type="checkbox"
+              checked={state.settings.lock_to_current_screen}
+              onChange={(e) =>
+                handleToggleSetting("lock_to_current_screen", e.target.checked)
+              }
+            />
+          </label>
+        </div>
+
+        <div className="card">
+          <div className="card-title">
+            <span>Updates</span>
+            <span className="peer-sub">v0.1.0</span>
+          </div>
+          <button
+            className="btn"
+            onClick={handleCheckForUpdates}
+            disabled={checkingUpdate}
+            style={{ justifyContent: "center" }}
+          >
+            <RefreshCw size={13} />
+            <span>{checkingUpdate ? "Checking..." : "Check for Updates"}</span>
+          </button>
+          {updateInfo && (
+            <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+              <div className="peer-sub">{updateInfo.message}</div>
+              {updateInfo.has_update && (
+                <button
+                  className="btn btn-primary"
+                  onClick={handleOpenUpdate}
+                  style={{ justifyContent: "center" }}
+                >
+                  <Download size={13} />
+                  <span>Download v{updateInfo.latest_version}</span>
+                </button>
+              )}
+            </div>
+          )}
+          {updateError && (
+            <div className="peer-sub" style={{ color: "var(--danger)" }}>
+              {updateError}
+            </div>
+          )}
+        </div>
+      </aside>
+
+      <main className="main-area">
+        {!state.has_permissions && (
+          <div className="perm-banner">
+            <AlertTriangle size={15} />
+            <span>
+              macOS Accessibility & Input Monitoring permissions required in
+              System Settings → Privacy & Security.
+            </span>
+          </div>
+        )}
+
+        <header className="topbar">
+          <div>
+            <strong>Display Arrangement</strong>{" "}
+            <span className="peer-sub" style={{ marginLeft: 8 }}>
+              Drag screens to match your physical desk · Failsafe return:
+              Ctrl+Alt+Esc
+            </span>
+          </div>
+          <span className="badge">
+            Active:{" "}
+            {state.layout.nodes.find((n) => n.peer_id === state.active_peer_id)
+              ?.name ?? state.self_name}
+          </span>
+        </header>
+
+        <div className="canvas-wrap" ref={canvasRef}>
+          {state.layout.nodes.map((node) => {
+            const primary = node.displays[0] ?? {
+              width: 1920,
+              height: 1080,
+              scale_factor: 1,
+            };
+            const w = Math.max(150, primary.width * CANVAS_SCALE);
+            const h = Math.max(96, primary.height * CANVAS_SCALE);
+            const left = 120 + node.offset_x * CANVAS_SCALE;
+            const top = 160 + node.offset_y * CANVAS_SCALE;
+            const isSelf = node.peer_id === state.self_id;
+            const isActive = node.peer_id === state.active_peer_id;
+
+            return (
+              <div
+                key={node.peer_id}
+                className={`monitor-node ${isSelf ? "self-node" : ""} ${
+                  isActive ? "active-cursor" : ""
+                }`}
+                style={{ width: w, height: h, left, top }}
+                onPointerDown={(e) => onPointerDownNode(e, node)}
+                onPointerMove={onPointerMoveNode}
+                onPointerUp={onPointerUpNode}
+              >
+                <div
+                  style={{
+                    display: "flex",
+                    justifyContent: "space-between",
+                    alignItems: "center",
+                  }}
+                >
+                  <span style={{ fontSize: 13, fontWeight: 600 }}>
+                    {node.name} {isSelf ? "(You)" : ""}
+                  </span>
+                  <Laptop size={14} color="#9ca3af" />
+                </div>
+                <div className="peer-sub">
+                  {node.os} · {Math.round(primary.width)}×
+                  {Math.round(primary.height)} @{primary.scale_factor}x
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </main>
+    </div>
+  );
+}

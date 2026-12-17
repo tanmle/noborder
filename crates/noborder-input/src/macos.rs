@@ -1,0 +1,310 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+use anyhow::{anyhow, Result};
+use core_foundation::runloop::{kCFRunLoopCommonModes, CFRunLoop};
+use core_graphics::display::{CGDisplay, CGPoint};
+use core_graphics::event::{
+    CGEvent, CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions,
+    CGEventTapPlacement, CGEventType, EventField, ScrollEventUnit,
+};
+use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
+use noborder_core::{DisplayInfo, KeyCode, Modifiers, MouseBtn};
+use tokio::sync::mpsc;
+use tracing::{error, info};
+
+use crate::{LocalInputEvent, NOBORDER_EVENT_TAG};
+
+#[link(name = "ApplicationServices", kind = "framework")]
+extern "C" {
+    fn AXIsProcessTrusted() -> bool;
+}
+
+pub fn has_input_permissions() -> bool {
+    unsafe { AXIsProcessTrusted() }
+}
+
+pub fn get_displays() -> Vec<DisplayInfo> {
+    let Ok(ids) = CGDisplay::active_displays() else {
+        return vec![];
+    };
+    let main_id = CGDisplay::main().id;
+    ids.into_iter()
+        .enumerate()
+        .map(|(idx, id)| {
+            let disp = CGDisplay::new(id);
+            let bounds = disp.bounds();
+            let scale = disp
+                .display_mode()
+                .map(|m| (m.pixel_width() as f32 / bounds.size.width as f32).max(1.0))
+                .unwrap_or(1.0);
+            DisplayInfo {
+                id: (idx + 1) as u32,
+                name: format!("Display {}", idx + 1),
+                x: bounds.origin.x as f32,
+                y: bounds.origin.y as f32,
+                width: bounds.size.width as f32,
+                height: bounds.size.height as f32,
+                scale_factor: scale,
+                is_primary: id == main_id,
+            }
+        })
+        .collect()
+}
+
+pub fn start_capture(
+    swallow_events: Arc<AtomicBool>,
+    tx: mpsc::UnboundedSender<LocalInputEvent>,
+) -> Result<()> {
+    std::thread::Builder::new()
+        .name("noborder-mac-tap".into())
+        .spawn(move || {
+            let current = CFRunLoop::get_current();
+            let events_of_interest = vec![
+                CGEventType::MouseMoved,
+                CGEventType::LeftMouseDown,
+                CGEventType::LeftMouseUp,
+                CGEventType::RightMouseDown,
+                CGEventType::RightMouseUp,
+                CGEventType::OtherMouseDown,
+                CGEventType::OtherMouseUp,
+                CGEventType::LeftMouseDragged,
+                CGEventType::RightMouseDragged,
+                CGEventType::ScrollWheel,
+                CGEventType::KeyDown,
+                CGEventType::KeyUp,
+                CGEventType::FlagsChanged,
+            ];
+
+            let tap = CGEventTap::new(
+                CGEventTapLocation::HID,
+                CGEventTapPlacement::HeadInsertEventTap,
+                CGEventTapOptions::Default,
+                events_of_interest,
+                move |_proxy, etype, event| {
+                    let user_data = event.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA);
+                    if user_data == NOBORDER_EVENT_TAG as i64 {
+                        return None;
+                    }
+
+                    let swallow = swallow_events.load(Ordering::Relaxed);
+                    match etype {
+                        CGEventType::MouseMoved
+                        | CGEventType::LeftMouseDragged
+                        | CGEventType::RightMouseDragged => {
+                            let loc = event.location();
+                            let dx = event.get_double_value_field(EventField::MOUSE_EVENT_DELTA_X) as f32;
+                            let dy = event.get_double_value_field(EventField::MOUSE_EVENT_DELTA_Y) as f32;
+                            let _ = tx.send(LocalInputEvent::MouseMove {
+                                x: loc.x as f32,
+                                y: loc.y as f32,
+                                dx,
+                                dy,
+                            });
+                        }
+                        CGEventType::LeftMouseDown | CGEventType::LeftMouseUp => {
+                            let _ = tx.send(LocalInputEvent::MouseButton {
+                                button: MouseBtn::Left,
+                                pressed: matches!(etype, CGEventType::LeftMouseDown),
+                            });
+                        }
+                        CGEventType::RightMouseDown | CGEventType::RightMouseUp => {
+                            let _ = tx.send(LocalInputEvent::MouseButton {
+                                button: MouseBtn::Right,
+                                pressed: matches!(etype, CGEventType::RightMouseDown),
+                            });
+                        }
+                        CGEventType::OtherMouseDown | CGEventType::OtherMouseUp => {
+                            let _ = tx.send(LocalInputEvent::MouseButton {
+                                button: MouseBtn::Middle,
+                                pressed: matches!(etype, CGEventType::OtherMouseDown),
+                            });
+                        }
+                        CGEventType::ScrollWheel => {
+                            let dy = event.get_double_value_field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_1) as f32;
+                            let dx = event.get_double_value_field(EventField::SCROLL_WHEEL_EVENT_POINT_DELTA_AXIS_2) as f32;
+                            let _ = tx.send(LocalInputEvent::MouseScroll {
+                                dx: dx / 10.0,
+                                dy: dy / 10.0,
+                                is_pixel: true,
+                            });
+                        }
+                        CGEventType::KeyDown | CGEventType::KeyUp => {
+                            let code = event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
+                            let flags = event.get_flags();
+                            let _ = tx.send(LocalInputEvent::Key {
+                                key: mac_keycode_to_keycode(code),
+                                pressed: matches!(etype, CGEventType::KeyDown),
+                                modifiers: flags_to_modifiers(flags),
+                            });
+                        }
+                        _ => {}
+                    }
+
+                    if swallow {
+                        event.set_type(CGEventType::Null);
+                    }
+                    None
+                },
+            );
+
+            match tap {
+                Ok(tap) => unsafe {
+                    let loop_source = tap.mach_port.create_runloop_source(0).unwrap();
+                    current.add_source(&loop_source, kCFRunLoopCommonModes);
+                    tap.enable();
+                    info!("macOS CGEventTap active");
+                    CFRunLoop::run_current();
+                },
+                Err(_) => {
+                    error!("Failed to create macOS CGEventTap — grant Accessibility & Input Monitoring permissions");
+                }
+            }
+        })
+        .map_err(|e| anyhow!("Failed to spawn macOS tap thread: {}", e))?;
+
+    Ok(())
+}
+
+pub fn inject_mouse_move_delta(dx: f32, dy: f32) {
+    let Ok(src) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+        return;
+    };
+    if let Ok(ev) = CGEvent::new(src.clone()) {
+        let cur = ev.location();
+        let next = CGPoint::new(cur.x + dx as f64, cur.y + dy as f64);
+        if let Ok(move_ev) = CGEvent::new_mouse_event(
+            src,
+            CGEventType::MouseMoved,
+            next,
+            core_graphics::event::CGMouseButton::Left,
+        ) {
+            move_ev.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, NOBORDER_EVENT_TAG as i64);
+            move_ev.post(CGEventTapLocation::HID);
+        }
+    }
+}
+
+pub fn inject_mouse_move_abs(x: f32, y: f32) {
+    let Ok(src) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+        return;
+    };
+    let pt = CGPoint::new(x as f64, y as f64);
+    if let Ok(ev) = CGEvent::new_mouse_event(
+        src,
+        CGEventType::MouseMoved,
+        pt,
+        core_graphics::event::CGMouseButton::Left,
+    ) {
+        ev.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, NOBORDER_EVENT_TAG as i64);
+        ev.post(CGEventTapLocation::HID);
+    }
+}
+
+pub fn inject_mouse_button(button: MouseBtn, pressed: bool) {
+    let Ok(src) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+        return;
+    };
+    let cur = CGEvent::new(src.clone()).map(|e| e.location()).unwrap_or(CGPoint::new(0.0, 0.0));
+    let (etype, cg_btn) = match (button, pressed) {
+        (MouseBtn::Left, true) => (CGEventType::LeftMouseDown, core_graphics::event::CGMouseButton::Left),
+        (MouseBtn::Left, false) => (CGEventType::LeftMouseUp, core_graphics::event::CGMouseButton::Left),
+        (MouseBtn::Right, true) => (CGEventType::RightMouseDown, core_graphics::event::CGMouseButton::Right),
+        (MouseBtn::Right, false) => (CGEventType::RightMouseUp, core_graphics::event::CGMouseButton::Right),
+        (_, true) => (CGEventType::OtherMouseDown, core_graphics::event::CGMouseButton::Center),
+        (_, false) => (CGEventType::OtherMouseUp, core_graphics::event::CGMouseButton::Center),
+    };
+    if let Ok(ev) = CGEvent::new_mouse_event(src, etype, cur, cg_btn) {
+        ev.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, NOBORDER_EVENT_TAG as i64);
+        ev.post(CGEventTapLocation::HID);
+    }
+}
+
+pub fn inject_mouse_scroll(dx: f32, dy: f32, _is_pixel: bool) {
+    let Ok(src) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+        return;
+    };
+    if let Ok(ev) = CGEvent::new_scroll_event(
+        src,
+        ScrollEventUnit::PIXEL,
+        2,
+        (dy * 12.0).round() as i32,
+        (dx * 12.0).round() as i32,
+        0,
+    ) {
+        ev.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, NOBORDER_EVENT_TAG as i64);
+        ev.post(CGEventTapLocation::HID);
+    }
+}
+
+pub fn inject_key(key: KeyCode, pressed: bool) {
+    let Some(mac_code) = keycode_to_mac(key) else {
+        return;
+    };
+    let Ok(src) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+        return;
+    };
+    if let Ok(ev) = CGEvent::new_keyboard_event(src, mac_code, pressed) {
+        ev.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, NOBORDER_EVENT_TAG as i64);
+        ev.post(CGEventTapLocation::HID);
+    }
+}
+
+fn flags_to_modifiers(flags: CGEventFlags) -> Modifiers {
+    Modifiers {
+        shift: flags.contains(CGEventFlags::CGEventFlagShift),
+        ctrl: flags.contains(CGEventFlags::CGEventFlagControl),
+        alt: flags.contains(CGEventFlags::CGEventFlagAlternate),
+        meta: flags.contains(CGEventFlags::CGEventFlagCommand),
+    }
+}
+
+fn mac_keycode_to_keycode(code: u16) -> KeyCode {
+    match code {
+        0 => KeyCode::KeyA, 11 => KeyCode::KeyB, 8 => KeyCode::KeyC, 2 => KeyCode::KeyD,
+        14 => KeyCode::KeyE, 3 => KeyCode::KeyF, 5 => KeyCode::KeyG, 4 => KeyCode::KeyH,
+        34 => KeyCode::KeyI, 38 => KeyCode::KeyJ, 40 => KeyCode::KeyK, 37 => KeyCode::KeyL,
+        46 => KeyCode::KeyM, 45 => KeyCode::KeyN, 31 => KeyCode::KeyO, 35 => KeyCode::KeyP,
+        12 => KeyCode::KeyQ, 15 => KeyCode::KeyR, 1 => KeyCode::KeyS, 17 => KeyCode::KeyT,
+        32 => KeyCode::KeyU, 9 => KeyCode::KeyV, 13 => KeyCode::KeyW, 7 => KeyCode::KeyX,
+        16 => KeyCode::KeyY, 6 => KeyCode::KeyZ,
+        29 => KeyCode::Digit0, 18 => KeyCode::Digit1, 19 => KeyCode::Digit2,
+        20 => KeyCode::Digit3, 21 => KeyCode::Digit4, 23 => KeyCode::Digit5,
+        22 => KeyCode::Digit6, 26 => KeyCode::Digit7, 28 => KeyCode::Digit8,
+        25 => KeyCode::Digit9,
+        53 => KeyCode::Escape, 48 => KeyCode::Tab, 57 => KeyCode::CapsLock,
+        49 => KeyCode::Space, 36 => KeyCode::Enter, 51 => KeyCode::Backspace,
+        117 => KeyCode::Delete, 126 => KeyCode::ArrowUp, 125 => KeyCode::ArrowDown,
+        123 => KeyCode::ArrowLeft, 124 => KeyCode::ArrowRight,
+        56 => KeyCode::ShiftLeft, 60 => KeyCode::ShiftRight,
+        59 => KeyCode::ControlLeft, 62 => KeyCode::ControlRight,
+        58 => KeyCode::AltLeft, 61 => KeyCode::AltRight,
+        55 => KeyCode::MetaLeft, 54 => KeyCode::MetaRight,
+        other => KeyCode::Unknown(other as u32),
+    }
+}
+
+fn keycode_to_mac(key: KeyCode) -> Option<u16> {
+    Some(match key {
+        KeyCode::KeyA => 0, KeyCode::KeyB => 11, KeyCode::KeyC => 8, KeyCode::KeyD => 2,
+        KeyCode::KeyE => 14, KeyCode::KeyF => 3, KeyCode::KeyG => 5, KeyCode::KeyH => 4,
+        KeyCode::KeyI => 34, KeyCode::KeyJ => 38, KeyCode::KeyK => 40, KeyCode::KeyL => 37,
+        KeyCode::KeyM => 46, KeyCode::KeyN => 45, KeyCode::KeyO => 31, KeyCode::KeyP => 35,
+        KeyCode::KeyQ => 12, KeyCode::KeyR => 15, KeyCode::KeyS => 1, KeyCode::KeyT => 17,
+        KeyCode::KeyU => 32, KeyCode::KeyV => 9, KeyCode::KeyW => 13, KeyCode::KeyX => 7,
+        KeyCode::KeyY => 16, KeyCode::KeyZ => 6,
+        KeyCode::Digit0 => 29, KeyCode::Digit1 => 18, KeyCode::Digit2 => 19,
+        KeyCode::Digit3 => 20, KeyCode::Digit4 => 21, KeyCode::Digit5 => 23,
+        KeyCode::Digit6 => 22, KeyCode::Digit7 => 26, KeyCode::Digit8 => 28,
+        KeyCode::Digit9 => 25,
+        KeyCode::Escape => 53, KeyCode::Tab => 48, KeyCode::CapsLock => 57,
+        KeyCode::Space => 49, KeyCode::Enter => 36, KeyCode::Backspace => 51,
+        KeyCode::Delete => 117, KeyCode::ArrowUp => 126, KeyCode::ArrowDown => 125,
+        KeyCode::ArrowLeft => 123, KeyCode::ArrowRight => 124,
+        KeyCode::ShiftLeft => 56, KeyCode::ShiftRight => 60,
+        KeyCode::ControlLeft => 59, KeyCode::ControlRight => 62,
+        KeyCode::AltLeft => 58, KeyCode::AltRight => 61,
+        KeyCode::MetaLeft => 55, KeyCode::MetaRight => 54,
+        _ => return None,
+    })
+}

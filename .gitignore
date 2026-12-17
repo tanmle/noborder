@@ -1,0 +1,18 @@
+# Target
+/target
+/node_modules
+/dist
+/src-tauri/target
+/src-tauri/gen
+
+# IDE & OS
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/
+.idea/
+
+# Local certs / runtime state
+*.pem
+*.key
+noborder-state.json

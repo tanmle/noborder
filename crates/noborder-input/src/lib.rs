@@ -1,0 +1,112 @@
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
+
+use anyhow::Result;
+use noborder_core::{DisplayInfo, KeyCode, Modifiers, MouseBtn};
+use tokio::sync::mpsc;
+
+#[cfg(target_os = "windows")]
+mod windows;
+#[cfg(target_os = "macos")]
+mod macos;
+
+pub const NOBORDER_EVENT_TAG: usize = 0x4E4F_424F;
+
+#[derive(Debug, Clone)]
+pub enum LocalInputEvent {
+    MouseMove {
+        x: f32,
+        y: f32,
+        dx: f32,
+        dy: f32,
+    },
+    MouseButton {
+        button: MouseBtn,
+        pressed: bool,
+    },
+    MouseScroll {
+        dx: f32,
+        dy: f32,
+        is_pixel: bool,
+    },
+    Key {
+        key: KeyCode,
+        pressed: bool,
+        modifiers: Modifiers,
+    },
+}
+
+pub fn get_displays() -> Vec<DisplayInfo> {
+    #[cfg(target_os = "windows")]
+    return windows::get_displays();
+    #[cfg(target_os = "macos")]
+    return macos::get_displays();
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    return vec![DisplayInfo {
+        id: 1,
+        name: "Default".into(),
+        x: 0.0,
+        y: 0.0,
+        width: 1920.0,
+        height: 1080.0,
+        scale_factor: 1.0,
+        is_primary: true,
+    }];
+}
+
+pub fn has_input_permissions() -> bool {
+    #[cfg(target_os = "macos")]
+    return macos::has_input_permissions();
+    #[cfg(not(target_os = "macos"))]
+    return true;
+}
+
+pub fn start_capture(
+    swallow_events: Arc<AtomicBool>,
+    tx: mpsc::UnboundedSender<LocalInputEvent>,
+) -> Result<()> {
+    #[cfg(target_os = "windows")]
+    return windows::start_capture(swallow_events, tx);
+    #[cfg(target_os = "macos")]
+    return macos::start_capture(swallow_events, tx);
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (swallow_events, tx);
+        Ok(())
+    }
+}
+
+pub fn inject_mouse_move_delta(dx: f32, dy: f32) {
+    #[cfg(target_os = "windows")]
+    windows::inject_mouse_move_delta(dx, dy);
+    #[cfg(target_os = "macos")]
+    macos::inject_mouse_move_delta(dx, dy);
+}
+
+pub fn inject_mouse_move_abs(x: f32, y: f32) {
+    #[cfg(target_os = "windows")]
+    windows::inject_mouse_move_abs(x, y);
+    #[cfg(target_os = "macos")]
+    macos::inject_mouse_move_abs(x, y);
+}
+
+pub fn inject_mouse_button(button: MouseBtn, pressed: bool) {
+    #[cfg(target_os = "windows")]
+    windows::inject_mouse_button(button, pressed);
+    #[cfg(target_os = "macos")]
+    macos::inject_mouse_button(button, pressed);
+}
+
+pub fn inject_mouse_scroll(dx: f32, dy: f32, is_pixel: bool) {
+    #[cfg(target_os = "windows")]
+    windows::inject_mouse_scroll(dx, dy, is_pixel);
+    #[cfg(target_os = "macos")]
+    macos::inject_mouse_scroll(dx, dy, is_pixel);
+}
+
+pub fn inject_key(key: KeyCode, pressed: bool) {
+    #[cfg(target_os = "windows")]
+    windows::inject_key(key, pressed);
+    #[cfg(target_os = "macos")]
+    macos::inject_key(key, pressed);
+}

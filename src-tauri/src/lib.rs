@@ -1,0 +1,139 @@
+mod coordinator;
+mod updater;
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use coordinator::{AppSettings, Coordinator, DashboardStateDto};
+use noborder_core::PeerId;
+use tauri::{
+    menu::{Menu, MenuItem},
+    tray::TrayIconBuilder,
+    Manager, State,
+};
+use uuid::Uuid;
+
+struct AppState {
+    coord: Arc<Coordinator>,
+}
+
+#[tauri::command]
+fn get_dashboard_state(state: State<'_, AppState>) -> DashboardStateDto {
+    state.coord.snapshot()
+}
+
+#[tauri::command]
+async fn pair_peer(
+    state: State<'_, AppState>,
+    addr: String,
+    pin: String,
+) -> Result<String, String> {
+    let sock: SocketAddr = addr.parse().map_err(|e| format!("Invalid address: {}", e))?;
+    state
+        .coord
+        .pair_with_peer(sock, pin)
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn move_layout_node(
+    state: State<'_, AppState>,
+    peer_id: String,
+    offset_x: f32,
+    offset_y: f32,
+) -> Result<DashboardStateDto, String> {
+    let uuid = Uuid::parse_str(&peer_id).map_err(|e| e.to_string())?;
+    state
+        .coord
+        .move_layout_node(PeerId(uuid), offset_x, offset_y);
+    Ok(state.coord.snapshot())
+}
+
+#[tauri::command]
+fn update_settings(
+    state: State<'_, AppState>,
+    settings: AppSettings,
+) -> DashboardStateDto {
+    state.coord.update_settings(settings);
+    state.coord.snapshot()
+}
+
+#[tauri::command]
+fn regenerate_pin(state: State<'_, AppState>) -> String {
+    state.coord.regenerate_pin()
+}
+
+#[tauri::command]
+async fn send_file_to_peer(
+    state: State<'_, AppState>,
+    peer_id: String,
+    file_path: String,
+) -> Result<(), String> {
+    let uuid = Uuid::parse_str(&peer_id).map_err(|e| e.to_string())?;
+    state
+        .coord
+        .send_file(PeerId(uuid), PathBuf::from(file_path))
+        .await
+        .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+async fn check_for_updates() -> Result<updater::UpdateInfo, String> {
+    updater::check_github_release().await
+}
+
+#[tauri::command]
+fn open_update_url(url: String) -> Result<(), String> {
+    updater::open_url_in_browser(&url)
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tracing_subscriber::fmt()
+        .with_env_filter("info,noborder=debug")
+        .init();
+
+    tauri::Builder::default()
+        .setup(|app| {
+            let handle = app.handle().clone();
+            let coord = tauri::async_runtime::block_on(Coordinator::init(handle))
+                .expect("Failed to initialize NoBorder coordinator");
+            app.manage(AppState { coord });
+
+            // System tray setup
+            let show_item = MenuItem::with_id(app, "show", "Open NoBorder", true, None::<&str>)?;
+            let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+
+            let _tray = TrayIconBuilder::new()
+                .icon(app.default_window_icon().unwrap().clone())
+                .menu(&menu)
+                .on_menu_event(|app, event| match event.id.as_ref() {
+                    "show" => {
+                        if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                    }
+                    "quit" => app.exit(0),
+                    _ => {}
+                })
+                .build(app)?;
+
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_dashboard_state,
+            pair_peer,
+            move_layout_node,
+            update_settings,
+            regenerate_pin,
+            send_file_to_peer,
+            check_for_updates,
+            open_update_url,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running NoBorder");
+}

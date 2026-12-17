@@ -1,0 +1,495 @@
+use std::mem::size_of;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use anyhow::{anyhow, Result};
+use noborder_core::{DisplayInfo, KeyCode, Modifiers, MouseBtn};
+use parking_lot::Mutex;
+use tokio::sync::mpsc;
+use tracing::{error, info};
+use windows_sys::Win32::Foundation::{BOOL, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+};
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+
+use crate::{LocalInputEvent, NOBORDER_EVENT_TAG};
+
+struct HookState {
+    swallow: Arc<AtomicBool>,
+    tx: mpsc::UnboundedSender<LocalInputEvent>,
+    last_pos: Mutex<Option<(i32, i32)>>,
+    modifiers: Mutex<Modifiers>,
+}
+
+static HOOK_STATE: OnceLock<HookState> = OnceLock::new();
+
+pub fn get_displays() -> Vec<DisplayInfo> {
+    let mut displays: Vec<DisplayInfo> = Vec::new();
+    unsafe {
+        let ptr = &mut displays as *mut Vec<DisplayInfo> as LPARAM;
+        EnumDisplayMonitors(std::ptr::null_mut(), std::ptr::null(), Some(monitor_enum_proc), ptr);
+    }
+    if displays.is_empty() {
+        displays.push(DisplayInfo {
+            id: 1,
+            name: "Primary".into(),
+            x: 0.0,
+            y: 0.0,
+            width: 1920.0,
+            height: 1080.0,
+            scale_factor: 1.0,
+            is_primary: true,
+        });
+    }
+    displays
+}
+
+unsafe extern "system" fn monitor_enum_proc(
+    hmon: HMONITOR,
+    _hdc: HDC,
+    _rect: *mut RECT,
+    lparam: LPARAM,
+) -> BOOL {
+    let list = &mut *(lparam as *mut Vec<DisplayInfo>);
+    let mut info: MONITORINFOEXW = std::mem::zeroed();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+
+    if GetMonitorInfoW(hmon, &mut info as *mut _ as *mut _) != 0 {
+        let mut dpi_x: u32 = 96;
+        let mut dpi_y: u32 = 96;
+        let _ = GetDpiForMonitor(hmon, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y);
+        let scale = (dpi_x as f32 / 96.0).max(1.0);
+
+        let r = info.monitorInfo.rcMonitor;
+        let w = (r.right - r.left) as f32 / scale;
+        let h = (r.bottom - r.top) as f32 / scale;
+        let x = r.left as f32 / scale;
+        let y = r.top as f32 / scale;
+
+        let name_len = info
+            .szDevice
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(info.szDevice.len());
+        let name = String::from_utf16_lossy(&info.szDevice[..name_len]);
+        let is_primary = (info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY) != 0;
+
+        list.push(DisplayInfo {
+            id: (list.len() + 1) as u32,
+            name,
+            x,
+            y,
+            width: w,
+            height: h,
+            scale_factor: scale,
+            is_primary,
+        });
+    }
+    1
+}
+
+pub fn start_capture(
+    swallow_events: Arc<AtomicBool>,
+    tx: mpsc::UnboundedSender<LocalInputEvent>,
+) -> Result<()> {
+    let _ = HOOK_STATE.set(HookState {
+        swallow: swallow_events,
+        tx,
+        last_pos: Mutex::new(None),
+        modifiers: Mutex::new(Modifiers::default()),
+    });
+
+    std::thread::Builder::new()
+        .name("noborder-win-hook".into())
+        .spawn(|| unsafe {
+            let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), std::ptr::null_mut(), 0);
+            let kbd_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kbd_hook_proc), std::ptr::null_mut(), 0);
+            if mouse_hook.is_null() || kbd_hook.is_null() {
+                error!("Failed to install Windows low-level input hooks");
+                return;
+            }
+            info!("Windows low-level mouse & keyboard hooks active");
+
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+
+            UnhookWindowsHookEx(mouse_hook);
+            UnhookWindowsHookEx(kbd_hook);
+        })
+        .map_err(|e| anyhow!("Failed to spawn Windows hook thread: {}", e))?;
+
+    Ok(())
+}
+
+unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let ms = &*(lparam as *const MSLLHOOKSTRUCT);
+        if ms.dwExtraInfo == NOBORDER_EVENT_TAG {
+            return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+        }
+
+        if let Some(state) = HOOK_STATE.get() {
+            let swallow = state.swallow.load(Ordering::Relaxed);
+            let msg = wparam as u32;
+
+            match msg {
+                WM_MOUSEMOVE => {
+                    let mut last = state.last_pos.lock();
+                    let (dx, dy) = if let Some((lx, ly)) = *last {
+                        ((ms.pt.x - lx) as f32, (ms.pt.y - ly) as f32)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    if !swallow {
+                        *last = Some((ms.pt.x, ms.pt.y));
+                    }
+                    let _ = state.tx.send(LocalInputEvent::MouseMove {
+                        x: ms.pt.x as f32,
+                        y: ms.pt.y as f32,
+                        dx,
+                        dy,
+                    });
+                    if swallow {
+                        return 1;
+                    }
+                }
+                WM_LBUTTONDOWN | WM_LBUTTONUP => {
+                    let _ = state.tx.send(LocalInputEvent::MouseButton {
+                        button: MouseBtn::Left,
+                        pressed: msg == WM_LBUTTONDOWN,
+                    });
+                    if swallow {
+                        return 1;
+                    }
+                }
+                WM_RBUTTONDOWN | WM_RBUTTONUP => {
+                    let _ = state.tx.send(LocalInputEvent::MouseButton {
+                        button: MouseBtn::Right,
+                        pressed: msg == WM_RBUTTONDOWN,
+                    });
+                    if swallow {
+                        return 1;
+                    }
+                }
+                WM_MBUTTONDOWN | WM_MBUTTONUP => {
+                    let _ = state.tx.send(LocalInputEvent::MouseButton {
+                        button: MouseBtn::Middle,
+                        pressed: msg == WM_MBUTTONDOWN,
+                    });
+                    if swallow {
+                        return 1;
+                    }
+                }
+                WM_MOUSEWHEEL => {
+                    let delta = ((ms.mouseData >> 16) as i16) as f32 / WHEEL_DELTA as f32;
+                    let _ = state.tx.send(LocalInputEvent::MouseScroll {
+                        dx: 0.0,
+                        dy: delta,
+                        is_pixel: false,
+                    });
+                    if swallow {
+                        return 1;
+                    }
+                }
+                WM_MOUSEHWHEEL => {
+                    let delta = ((ms.mouseData >> 16) as i16) as f32 / WHEEL_DELTA as f32;
+                    let _ = state.tx.send(LocalInputEvent::MouseScroll {
+                        dx: delta,
+                        dy: 0.0,
+                        is_pixel: false,
+                    });
+                    if swallow {
+                        return 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+}
+
+unsafe extern "system" fn kbd_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if code >= 0 {
+        let kb = &*(lparam as *const KBDLLHOOKSTRUCT);
+        if kb.dwExtraInfo == NOBORDER_EVENT_TAG {
+            return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
+        }
+
+        if let Some(state) = HOOK_STATE.get() {
+            let swallow = state.swallow.load(Ordering::Relaxed);
+            let msg = wparam as u32;
+            let pressed = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
+            let key = vk_to_keycode(kb.vkCode);
+
+            let mut mods = state.modifiers.lock();
+            match key {
+                KeyCode::ShiftLeft | KeyCode::ShiftRight => mods.shift = pressed,
+                KeyCode::ControlLeft | KeyCode::ControlRight => mods.ctrl = pressed,
+                KeyCode::AltLeft | KeyCode::AltRight => mods.alt = pressed,
+                KeyCode::MetaLeft | KeyCode::MetaRight => mods.meta = pressed,
+                _ => {}
+            }
+            let current_mods = *mods;
+            drop(mods);
+
+            let _ = state.tx.send(LocalInputEvent::Key {
+                key,
+                pressed,
+                modifiers: current_mods,
+            });
+
+            if swallow {
+                return 1;
+            }
+        }
+    }
+    CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
+}
+
+pub fn inject_mouse_move_delta(dx: f32, dy: f32) {
+    unsafe {
+        let mut pt: POINT = std::mem::zeroed();
+        if GetCursorPos(&mut pt) != 0 {
+            SetCursorPos(pt.x + dx.round() as i32, pt.y + dy.round() as i32);
+        }
+    }
+}
+
+pub fn inject_mouse_move_abs(x: f32, y: f32) {
+    unsafe {
+        SetCursorPos(x.round() as i32, y.round() as i32);
+    }
+}
+
+pub fn inject_mouse_button(button: MouseBtn, pressed: bool) {
+    let flags = match (button, pressed) {
+        (MouseBtn::Left, true) => MOUSEEVENTF_LEFTDOWN,
+        (MouseBtn::Left, false) => MOUSEEVENTF_LEFTUP,
+        (MouseBtn::Right, true) => MOUSEEVENTF_RIGHTDOWN,
+        (MouseBtn::Right, false) => MOUSEEVENTF_RIGHTUP,
+        (MouseBtn::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
+        (MouseBtn::Middle, false) => MOUSEEVENTF_MIDDLEUP,
+        (MouseBtn::Back | MouseBtn::Forward, true) => MOUSEEVENTF_XDOWN,
+        (MouseBtn::Back | MouseBtn::Forward, false) => MOUSEEVENTF_XUP,
+    };
+
+    let mouse_data = match button {
+        MouseBtn::Back => 1,
+        MouseBtn::Forward => 2,
+        _ => 0,
+    };
+
+    unsafe {
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: mouse_data,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: NOBORDER_EVENT_TAG,
+                },
+            },
+        };
+        SendInput(1, &input, size_of::<INPUT>() as i32);
+    }
+}
+
+pub fn inject_mouse_scroll(dx: f32, dy: f32, is_pixel: bool) {
+    let mult = if is_pixel { 4.0 } else { WHEEL_DELTA as f32 };
+    unsafe {
+        if dy.abs() > 0.001 {
+            let input = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: (dy * mult).round() as i32 as u32,
+                        dwFlags: MOUSEEVENTF_WHEEL,
+                        time: 0,
+                        dwExtraInfo: NOBORDER_EVENT_TAG,
+                    },
+                },
+            };
+            SendInput(1, &input, size_of::<INPUT>() as i32);
+        }
+        if dx.abs() > 0.001 {
+            let input = INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: (dx * mult).round() as i32 as u32,
+                        dwFlags: MOUSEEVENTF_HWHEEL,
+                        time: 0,
+                        dwExtraInfo: NOBORDER_EVENT_TAG,
+                    },
+                },
+            };
+            SendInput(1, &input, size_of::<INPUT>() as i32);
+        }
+    }
+}
+
+pub fn inject_key(key: KeyCode, pressed: bool) {
+    let Some(vk) = keycode_to_vk(key) else {
+        return;
+    };
+    let mut flags = if pressed { 0 } else { KEYEVENTF_KEYUP };
+    if matches!(
+        key,
+        KeyCode::ArrowUp
+            | KeyCode::ArrowDown
+            | KeyCode::ArrowLeft
+            | KeyCode::ArrowRight
+            | KeyCode::Home
+            | KeyCode::End
+            | KeyCode::PageUp
+            | KeyCode::PageDown
+            | KeyCode::Insert
+            | KeyCode::Delete
+            | KeyCode::MetaLeft
+            | KeyCode::MetaRight
+            | KeyCode::ControlRight
+            | KeyCode::AltRight
+    ) {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+
+    unsafe {
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: vk,
+                    wScan: MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) as u16,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: NOBORDER_EVENT_TAG,
+                },
+            },
+        };
+        SendInput(1, &input, size_of::<INPUT>() as i32);
+    }
+}
+
+fn vk_to_keycode(vk: u32) -> KeyCode {
+    match vk as u16 {
+        0x41 => KeyCode::KeyA, 0x42 => KeyCode::KeyB, 0x43 => KeyCode::KeyC, 0x44 => KeyCode::KeyD,
+        0x45 => KeyCode::KeyE, 0x46 => KeyCode::KeyF, 0x47 => KeyCode::KeyG, 0x48 => KeyCode::KeyH,
+        0x49 => KeyCode::KeyI, 0x4A => KeyCode::KeyJ, 0x4B => KeyCode::KeyK, 0x4C => KeyCode::KeyL,
+        0x4D => KeyCode::KeyM, 0x4E => KeyCode::KeyN, 0x4F => KeyCode::KeyO, 0x50 => KeyCode::KeyP,
+        0x51 => KeyCode::KeyQ, 0x52 => KeyCode::KeyR, 0x53 => KeyCode::KeyS, 0x54 => KeyCode::KeyT,
+        0x55 => KeyCode::KeyU, 0x56 => KeyCode::KeyV, 0x57 => KeyCode::KeyW, 0x58 => KeyCode::KeyX,
+        0x59 => KeyCode::KeyY, 0x5A => KeyCode::KeyZ,
+        0x30 => KeyCode::Digit0, 0x31 => KeyCode::Digit1, 0x32 => KeyCode::Digit2,
+        0x33 => KeyCode::Digit3, 0x34 => KeyCode::Digit4, 0x35 => KeyCode::Digit5,
+        0x36 => KeyCode::Digit6, 0x37 => KeyCode::Digit7, 0x38 => KeyCode::Digit8,
+        0x39 => KeyCode::Digit9,
+        VK_F1 => KeyCode::F1, VK_F2 => KeyCode::F2, VK_F3 => KeyCode::F3, VK_F4 => KeyCode::F4,
+        VK_F5 => KeyCode::F5, VK_F6 => KeyCode::F6, VK_F7 => KeyCode::F7, VK_F8 => KeyCode::F8,
+        VK_F9 => KeyCode::F9, VK_F10 => KeyCode::F10, VK_F11 => KeyCode::F11, VK_F12 => KeyCode::F12,
+        VK_ESCAPE => KeyCode::Escape,
+        VK_TAB => KeyCode::Tab,
+        VK_CAPITAL => KeyCode::CapsLock,
+        VK_SPACE => KeyCode::Space,
+        VK_RETURN => KeyCode::Enter,
+        VK_BACK => KeyCode::Backspace,
+        VK_DELETE => KeyCode::Delete,
+        VK_INSERT => KeyCode::Insert,
+        VK_HOME => KeyCode::Home,
+        VK_END => KeyCode::End,
+        VK_PRIOR => KeyCode::PageUp,
+        VK_NEXT => KeyCode::PageDown,
+        VK_UP => KeyCode::ArrowUp,
+        VK_DOWN => KeyCode::ArrowDown,
+        VK_LEFT => KeyCode::ArrowLeft,
+        VK_RIGHT => KeyCode::ArrowRight,
+        VK_LSHIFT => KeyCode::ShiftLeft,
+        VK_RSHIFT => KeyCode::ShiftRight,
+        VK_LCONTROL => KeyCode::ControlLeft,
+        VK_RCONTROL => KeyCode::ControlRight,
+        VK_LMENU => KeyCode::AltLeft,
+        VK_RMENU => KeyCode::AltRight,
+        VK_LWIN => KeyCode::MetaLeft,
+        VK_RWIN => KeyCode::MetaRight,
+        VK_OEM_MINUS => KeyCode::Minus,
+        VK_OEM_PLUS => KeyCode::Equal,
+        VK_OEM_4 => KeyCode::BracketLeft,
+        VK_OEM_6 => KeyCode::BracketRight,
+        VK_OEM_5 => KeyCode::Backslash,
+        VK_OEM_1 => KeyCode::Semicolon,
+        VK_OEM_7 => KeyCode::Quote,
+        VK_OEM_3 => KeyCode::Backquote,
+        VK_OEM_COMMA => KeyCode::Comma,
+        VK_OEM_PERIOD => KeyCode::Period,
+        VK_OEM_2 => KeyCode::Slash,
+        other => KeyCode::Unknown(other as u32),
+    }
+}
+
+fn keycode_to_vk(key: KeyCode) -> Option<u16> {
+    Some(match key {
+        KeyCode::KeyA => 0x41, KeyCode::KeyB => 0x42, KeyCode::KeyC => 0x43, KeyCode::KeyD => 0x44,
+        KeyCode::KeyE => 0x45, KeyCode::KeyF => 0x46, KeyCode::KeyG => 0x47, KeyCode::KeyH => 0x48,
+        KeyCode::KeyI => 0x49, KeyCode::KeyJ => 0x4A, KeyCode::KeyK => 0x4B, KeyCode::KeyL => 0x4C,
+        KeyCode::KeyM => 0x4D, KeyCode::KeyN => 0x4E, KeyCode::KeyO => 0x4F, KeyCode::KeyP => 0x50,
+        KeyCode::KeyQ => 0x51, KeyCode::KeyR => 0x52, KeyCode::KeyS => 0x53, KeyCode::KeyT => 0x54,
+        KeyCode::KeyU => 0x55, KeyCode::KeyV => 0x56, KeyCode::KeyW => 0x57, KeyCode::KeyX => 0x58,
+        KeyCode::KeyY => 0x59, KeyCode::KeyZ => 0x5A,
+        KeyCode::Digit0 => 0x30, KeyCode::Digit1 => 0x31, KeyCode::Digit2 => 0x32,
+        KeyCode::Digit3 => 0x33, KeyCode::Digit4 => 0x34, KeyCode::Digit5 => 0x35,
+        KeyCode::Digit6 => 0x36, KeyCode::Digit7 => 0x37, KeyCode::Digit8 => 0x38,
+        KeyCode::Digit9 => 0x39,
+        KeyCode::F1 => VK_F1, KeyCode::F2 => VK_F2, KeyCode::F3 => VK_F3, KeyCode::F4 => VK_F4,
+        KeyCode::F5 => VK_F5, KeyCode::F6 => VK_F6, KeyCode::F7 => VK_F7, KeyCode::F8 => VK_F8,
+        KeyCode::F9 => VK_F9, KeyCode::F10 => VK_F10, KeyCode::F11 => VK_F11, KeyCode::F12 => VK_F12,
+        KeyCode::Escape => VK_ESCAPE,
+        KeyCode::Tab => VK_TAB,
+        KeyCode::CapsLock => VK_CAPITAL,
+        KeyCode::Space => VK_SPACE,
+        KeyCode::Enter => VK_RETURN,
+        KeyCode::Backspace => VK_BACK,
+        KeyCode::Delete => VK_DELETE,
+        KeyCode::Insert => VK_INSERT,
+        KeyCode::Home => VK_HOME,
+        KeyCode::End => VK_END,
+        KeyCode::PageUp => VK_PRIOR,
+        KeyCode::PageDown => VK_NEXT,
+        KeyCode::ArrowUp => VK_UP,
+        KeyCode::ArrowDown => VK_DOWN,
+        KeyCode::ArrowLeft => VK_LEFT,
+        KeyCode::ArrowRight => VK_RIGHT,
+        KeyCode::ShiftLeft => VK_LSHIFT,
+        KeyCode::ShiftRight => VK_RSHIFT,
+        KeyCode::ControlLeft => VK_LCONTROL,
+        KeyCode::ControlRight => VK_RCONTROL,
+        KeyCode::AltLeft => VK_LMENU,
+        KeyCode::AltRight => VK_RMENU,
+        KeyCode::MetaLeft => VK_LWIN,
+        KeyCode::MetaRight => VK_RWIN,
+        KeyCode::Minus => VK_OEM_MINUS,
+        KeyCode::Equal => VK_OEM_PLUS,
+        KeyCode::BracketLeft => VK_OEM_4,
+        KeyCode::BracketRight => VK_OEM_6,
+        KeyCode::Backslash => VK_OEM_5,
+        KeyCode::Semicolon => VK_OEM_1,
+        KeyCode::Quote => VK_OEM_7,
+        KeyCode::Backquote => VK_OEM_3,
+        KeyCode::Comma => VK_OEM_COMMA,
+        KeyCode::Period => VK_OEM_PERIOD,
+        KeyCode::Slash => VK_OEM_2,
+        _ => return None,
+    })
+}
