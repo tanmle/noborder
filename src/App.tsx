@@ -31,6 +31,28 @@ interface PeerLayoutNode {
   displays: DisplayInfo[];
 }
 
+function getNodeBounds(n: PeerLayoutNode) {
+  if (!n.displays.length) {
+    return {
+      minX: n.offset_x,
+      minY: n.offset_y,
+      maxX: n.offset_x + 1920,
+      maxY: n.offset_y + 1080,
+    };
+  }
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const d of n.displays) {
+    minX = Math.min(minX, n.offset_x + d.x);
+    minY = Math.min(minY, n.offset_y + d.y);
+    maxX = Math.max(maxX, n.offset_x + d.x + d.width);
+    maxY = Math.max(maxY, n.offset_y + d.y + d.height);
+  }
+  return { minX, minY, maxX, maxY };
+}
+
 interface DiscoveredPeer {
   peer_id: string;
   name: string;
@@ -439,11 +461,11 @@ export default function App() {
               let maxRawX = -Infinity;
               let maxRawY = -Infinity;
               for (const n of state.layout.nodes) {
-                const p = n.displays[0] ?? { width: 1920, height: 1080 };
-                minRawX = Math.min(minRawX, n.offset_x);
-                minRawY = Math.min(minRawY, n.offset_y);
-                maxRawX = Math.max(maxRawX, n.offset_x + p.width);
-                maxRawY = Math.max(maxRawY, n.offset_y + p.height);
+                const b = getNodeBounds(n);
+                minRawX = Math.min(minRawX, b.minX);
+                minRawY = Math.min(minRawY, b.minY);
+                maxRawX = Math.max(maxRawX, b.maxX);
+                maxRawY = Math.max(maxRawY, b.maxY);
               }
               const spanW = Math.max(1, maxRawX - minRawX);
               const spanH = Math.max(1, maxRawY - minRawY);
@@ -463,15 +485,13 @@ export default function App() {
                 : 24;
 
               return state.layout.nodes.map((node) => {
-                const primary = node.displays[0] ?? {
-                  width: 1920,
-                  height: 1080,
-                  scale_factor: 1,
-                };
-                const w = Math.max(72, primary.width * scale);
-                const h = Math.max(42, primary.height * scale);
-                const left = originX + node.offset_x * scale;
-                const top = originY + node.offset_y * scale;
+                const b = getNodeBounds(node);
+                const totalW = b.maxX - b.minX;
+                const totalH = b.maxY - b.minY;
+                const w = Math.max(72, totalW * scale);
+                const h = Math.max(42, totalH * scale);
+                const left = originX + b.minX * scale;
+                const top = originY + b.minY * scale;
                 const isSelf = node.peer_id === state.self_id;
                 const isActive = node.peer_id === state.active_peer_id;
 
@@ -496,7 +516,8 @@ export default function App() {
                       {node.name} {isSelf ? "(You)" : ""}
                     </span>
                     <span style={{ fontSize: 10, color: "var(--muted)" }}>
-                      {Math.round(primary.width)}×{Math.round(primary.height)}
+                      {Math.round(totalW)}×{Math.round(totalH)}
+                      {node.displays.length > 1 ? ` · ${node.displays.length}m` : ""}
                     </span>
                   </div>
                 );
@@ -729,7 +750,7 @@ export default function App() {
 
       {/* Compact Footer */}
       <footer className="compact-footer">
-        <span>v0.3.3 · Tray-first</span>
+        <span>v0.3.4 · Tray-first</span>
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
           {updateInfo && !updateInfo.has_update && (
             <span style={{ color: "var(--ok)" }}>Up to date</span>

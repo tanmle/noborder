@@ -40,6 +40,70 @@ impl PeerLayoutNode {
         }
         (min_x, min_y, max_x, max_y)
     }
+
+    /// Returns `(display_index, (x0, y0, x1, y1))` in local coordinates for the
+    /// display containing `(local_x, local_y)`, or the nearest display if outside.
+    fn display_at(&self, local_x: f32, local_y: f32) -> (usize, (f32, f32, f32, f32)) {
+        if self.displays.is_empty() {
+            return (0, (0.0, 0.0, 1920.0, 1080.0));
+        }
+        let mut best_idx = 0;
+        let mut best_dist = f32::MAX;
+        for (i, d) in self.displays.iter().enumerate() {
+            let (x0, y0, x1, y1) = (d.x, d.y, d.x + d.width, d.y + d.height);
+            if local_x >= x0 && local_x < x1 && local_y >= y0 && local_y < y1 {
+                return (i, (x0, y0, x1, y1));
+            }
+            let dx = if local_x < x0 { x0 - local_x } else if local_x >= x1 { local_x - (x1 - 1.0) } else { 0.0 };
+            let dy = if local_y < y0 { y0 - local_y } else if local_y >= y1 { local_y - (y1 - 1.0) } else { 0.0 };
+            let dist = dx * dx + dy * dy;
+            if dist < best_dist {
+                best_dist = dist;
+                best_idx = i;
+            }
+        }
+        let d = &self.displays[best_idx];
+        (best_idx, (d.x, d.y, d.x + d.width, d.y + d.height))
+    }
+
+    /// True if another local display touches `current_idx` along `edge` at `(local_x, local_y)`.
+    fn has_adjacent_display(
+        &self,
+        current_idx: usize,
+        edge: ScreenEdge,
+        local_x: f32,
+        local_y: f32,
+    ) -> bool {
+        let Some(cur) = self.displays.get(current_idx) else {
+            return false;
+        };
+        let (cx0, cy0, cx1, cy1) = (cur.x, cur.y, cur.x + cur.width, cur.y + cur.height);
+        const SEAM_TOL: f32 = 4.0;
+        for (i, o) in self.displays.iter().enumerate() {
+            if i == current_idx {
+                continue;
+            }
+            let (ox0, oy0, ox1, oy1) = (o.x, o.y, o.x + o.width, o.y + o.height);
+            let touches = match edge {
+                ScreenEdge::Left => {
+                    (ox1 - cx0).abs() <= SEAM_TOL && local_y >= oy0 - 1.0 && local_y <= oy1 + 1.0
+                }
+                ScreenEdge::Right => {
+                    (ox0 - cx1).abs() <= SEAM_TOL && local_y >= oy0 - 1.0 && local_y <= oy1 + 1.0
+                }
+                ScreenEdge::Top => {
+                    (oy1 - cy0).abs() <= SEAM_TOL && local_x >= ox0 - 1.0 && local_x <= ox1 + 1.0
+                }
+                ScreenEdge::Bottom => {
+                    (oy0 - cy1).abs() <= SEAM_TOL && local_x >= ox0 - 1.0 && local_x <= ox1 + 1.0
+                }
+            };
+            if touches {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -236,6 +300,13 @@ impl VirtualLayout {
     ) -> Option<EdgeTransition> {
         let current = self.node(current_peer)?;
         let (min_x, min_y, max_x, max_y) = current.bounds();
+        let (d_idx, (lx0, ly0, lx1, ly1)) = current.display_at(local_x, local_y);
+        let (d_min_x, d_min_y, d_max_x, d_max_y) = (
+            current.offset_x + lx0,
+            current.offset_y + ly0,
+            current.offset_x + lx1,
+            current.offset_y + ly1,
+        );
 
         let cx = current.offset_x + local_x;
         let cy = current.offset_y + local_y;
@@ -256,13 +327,25 @@ impl VirtualLayout {
             }
         };
 
-        let edge = if nx <= min_x && toward(dx, false) {
+        let edge = if nx <= d_min_x
+            && toward(dx, false)
+            && !current.has_adjacent_display(d_idx, ScreenEdge::Left, local_x, local_y)
+        {
             ScreenEdge::Left
-        } else if nx >= max_x - 1.0 && toward(dx, true) {
+        } else if nx >= d_max_x - 1.0
+            && toward(dx, true)
+            && !current.has_adjacent_display(d_idx, ScreenEdge::Right, local_x, local_y)
+        {
             ScreenEdge::Right
-        } else if ny <= min_y && toward(dy, false) {
+        } else if ny <= d_min_y
+            && toward(dy, false)
+            && !current.has_adjacent_display(d_idx, ScreenEdge::Top, local_x, local_y)
+        {
             ScreenEdge::Top
-        } else if ny >= max_y - 1.0 && toward(dy, true) {
+        } else if ny >= d_max_y - 1.0
+            && toward(dy, true)
+            && !current.has_adjacent_display(d_idx, ScreenEdge::Bottom, local_x, local_y)
+        {
             ScreenEdge::Bottom
         } else {
             return None;
@@ -271,10 +354,10 @@ impl VirtualLayout {
         if deadzone_px > 0.0 {
             let in_deadzone = match edge {
                 ScreenEdge::Left | ScreenEdge::Right => {
-                    cy < min_y + deadzone_px || cy > max_y - deadzone_px
+                    cy < d_min_y + deadzone_px || cy > d_max_y - deadzone_px
                 }
                 ScreenEdge::Top | ScreenEdge::Bottom => {
-                    cx < min_x + deadzone_px || cx > max_x - deadzone_px
+                    cx < d_min_x + deadzone_px || cx > d_max_x - deadzone_px
                 }
             };
             if in_deadzone {
@@ -292,22 +375,22 @@ impl VirtualLayout {
             let (c_min_x, c_min_y, c_max_x, c_max_y) = candidate.bounds();
             let (gap, overlaps, perp_dist) = match edge {
                 ScreenEdge::Right => (
-                    (c_min_x - max_x).abs(),
+                    (c_min_x - d_max_x).abs().min((c_min_x - max_x).abs()),
                     cy >= c_min_y && cy < c_max_y,
                     if cy < c_min_y { c_min_y - cy } else if cy >= c_max_y { cy - c_max_y } else { 0.0 },
                 ),
                 ScreenEdge::Left => (
-                    (min_x - c_max_x).abs(),
+                    (d_min_x - c_max_x).abs().min((min_x - c_max_x).abs()),
                     cy >= c_min_y && cy < c_max_y,
                     if cy < c_min_y { c_min_y - cy } else if cy >= c_max_y { cy - c_max_y } else { 0.0 },
                 ),
                 ScreenEdge::Bottom => (
-                    (c_min_y - max_y).abs(),
+                    (c_min_y - d_max_y).abs().min((c_min_y - max_y).abs()),
                     cx >= c_min_x && cx < c_max_x,
                     if cx < c_min_x { c_min_x - cx } else if cx >= c_max_x { cx - c_max_x } else { 0.0 },
                 ),
                 ScreenEdge::Top => (
-                    (min_y - c_max_y).abs(),
+                    (d_min_y - c_max_y).abs().min((min_y - c_max_y).abs()),
                     cx >= c_min_x && cx < c_max_x,
                     if cx < c_min_x { c_min_x - cx } else if cx >= c_max_x { cx - c_max_x } else { 0.0 },
                 ),
@@ -360,7 +443,19 @@ impl VirtualLayout {
             ScreenEdge::Top => (along_x, min_y + LANDING_INSET),
             ScreenEdge::Bottom => (along_x, max_y - 1.0 - LANDING_INSET),
         };
-        Some((canvas_x - target.offset_x, canvas_y - target.offset_y))
+        let (mut lx, mut ly) = (canvas_x - target.offset_x, canvas_y - target.offset_y);
+        if target.displays.len() > 1 {
+            let (_, (dx0, dy0, dx1, dy1)) = target.display_at(lx, ly);
+            match entry_edge {
+                ScreenEdge::Left => lx = (dx0 + LANDING_INSET).min(dx1 - 1.0),
+                ScreenEdge::Right => lx = (dx1 - 1.0 - LANDING_INSET).max(dx0),
+                ScreenEdge::Top => ly = (dy0 + LANDING_INSET).min(dy1 - 1.0),
+                ScreenEdge::Bottom => ly = (dy1 - 1.0 - LANDING_INSET).max(dy0),
+            }
+            lx = lx.clamp(dx0, dx1 - 1.0);
+            ly = ly.clamp(dy0, dy1 - 1.0);
+        }
+        Some((lx, ly))
     }
 }
 
@@ -526,5 +621,64 @@ pub(crate) mod tests {
         // Moving left on B now correctly reaches A.
         let t = on_b.check_edge_crossing(b_id, 0.0, 540.0, -3.0, 0.0).unwrap();
         assert_eq!(t.target_peer, a_id);
+    }
+
+    #[test]
+    fn multi_monitor_staggered_top_edge_crossing() {
+        let mut layout = VirtualLayout::new();
+        let lopc_id = PeerId::new();
+        let lopc = PeerLayoutNode {
+            peer_id: lopc_id,
+            name: "LOPC".into(),
+            os: OsKind::Windows,
+            offset_x: 0.0,
+            offset_y: 0.0,
+            displays: vec![
+                DisplayInfo {
+                    id: 1,
+                    name: "Display1".into(),
+                    x: 0.0,
+                    y: 0.0,
+                    width: 1920.0,
+                    height: 1080.0,
+                    scale_factor: 1.0,
+                    is_primary: true,
+                },
+                DisplayInfo {
+                    id: 2,
+                    name: "Display2".into(),
+                    x: 1920.0,
+                    y: -360.0,
+                    width: 2560.0,
+                    height: 1440.0,
+                    scale_factor: 1.0,
+                    is_primary: false,
+                },
+            ],
+        };
+        // MacBook snapped above LOPC's bounding box (min_y = -360).
+        let mac = make_node("MacBook", 1512.0, 982.0, 600.0, -360.0 - 982.0);
+        let mac_id = mac.peer_id;
+        layout.nodes.push(lopc);
+        layout.nodes.push(mac);
+
+        // Moving up from Monitor 1's top edge (y = 0) must still reach MacBook.
+        let t1 = layout
+            .check_edge_crossing(lopc_id, 960.0, 0.0, 0.0, -4.0)
+            .unwrap();
+        assert_eq!(t1.target_peer, mac_id);
+        assert_eq!(t1.entry_edge, ScreenEdge::Bottom);
+
+        // Moving right from Monitor 1 into Monitor 2 (x = 1919) must NOT cross to another PC.
+        assert!(layout
+            .check_edge_crossing(lopc_id, 1919.0, 540.0, 4.0, 0.0)
+            .is_none());
+
+        // Returning from MacBook back onto LOPC lands inside Monitor 1 (y >= 0), not dead space.
+        let (lx, ly) = layout
+            .landing_coords(lopc_id, ScreenEdge::Top, 0.25)
+            .unwrap();
+        assert!((0.0..1920.0).contains(&lx));
+        assert!(ly >= 0.0 && ly < 1080.0);
     }
 }
