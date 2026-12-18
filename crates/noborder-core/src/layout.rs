@@ -284,23 +284,46 @@ impl VirtualLayout {
 
         let tolerance = 64.0;
         let mut best: Option<(f32, &PeerLayoutNode)> = None;
+        let mut fallback: Option<(f32, &PeerLayoutNode)> = None;
         for candidate in &self.nodes {
             if candidate.peer_id == current_peer {
                 continue;
             }
             let (c_min_x, c_min_y, c_max_x, c_max_y) = candidate.bounds();
-            let (gap, overlaps) = match edge {
-                ScreenEdge::Right => ((c_min_x - max_x).abs(), cy >= c_min_y && cy < c_max_y),
-                ScreenEdge::Left => ((min_x - c_max_x).abs(), cy >= c_min_y && cy < c_max_y),
-                ScreenEdge::Bottom => ((c_min_y - max_y).abs(), cx >= c_min_x && cx < c_max_x),
-                ScreenEdge::Top => ((min_y - c_max_y).abs(), cx >= c_min_x && cx < c_max_x),
+            let (gap, overlaps, perp_dist) = match edge {
+                ScreenEdge::Right => (
+                    (c_min_x - max_x).abs(),
+                    cy >= c_min_y && cy < c_max_y,
+                    if cy < c_min_y { c_min_y - cy } else if cy >= c_max_y { cy - c_max_y } else { 0.0 },
+                ),
+                ScreenEdge::Left => (
+                    (min_x - c_max_x).abs(),
+                    cy >= c_min_y && cy < c_max_y,
+                    if cy < c_min_y { c_min_y - cy } else if cy >= c_max_y { cy - c_max_y } else { 0.0 },
+                ),
+                ScreenEdge::Bottom => (
+                    (c_min_y - max_y).abs(),
+                    cx >= c_min_x && cx < c_max_x,
+                    if cx < c_min_x { c_min_x - cx } else if cx >= c_max_x { cx - c_max_x } else { 0.0 },
+                ),
+                ScreenEdge::Top => (
+                    (min_y - c_max_y).abs(),
+                    cx >= c_min_x && cx < c_max_x,
+                    if cx < c_min_x { c_min_x - cx } else if cx >= c_max_x { cx - c_max_x } else { 0.0 },
+                ),
             };
-            if overlaps && gap <= tolerance && best.map_or(true, |(g, _)| gap < g) {
-                best = Some((gap, candidate));
+            if gap <= tolerance {
+                if overlaps {
+                    if best.map_or(true, |(g, _)| gap < g) {
+                        best = Some((gap, candidate));
+                    }
+                } else if fallback.map_or(true, |(d, _)| perp_dist < d) {
+                    fallback = Some((perp_dist, candidate));
+                }
             }
         }
 
-        let (_, target) = best?;
+        let (_, target) = best.or(fallback)?;
         let (t_min_x, t_min_y, t_max_x, t_max_y) = target.bounds();
         let pos_norm = match edge {
             ScreenEdge::Left | ScreenEdge::Right => {
@@ -383,14 +406,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn no_crossing_where_screens_do_not_overlap() {
+    fn crossing_onto_narrower_screen_above_works_across_full_width() {
         let mut layout = VirtualLayout::new();
         let win = make_node("WinPC", 1920.0, 1080.0, 0.0, 0.0);
-        let mac = make_node("MacBook", 1512.0, 982.0, 1920.0, 0.0);
-        let win_id = win.peer_id;
+        let mac = make_node("MacBook", 1512.0, 982.0, 0.0, -982.0);
+        let (win_id, mac_id) = (win.peer_id, mac.peer_id);
         layout.nodes.push(win);
         layout.nodes.push(mac);
-        assert!(layout.check_edge_crossing(win_id, 1919.0, 1000.0, 5.0, 0.0).is_none());
+        let t = layout.check_edge_crossing(win_id, 1750.0, 0.0, 0.0, -5.0).unwrap();
+        assert_eq!(t.target_peer, mac_id);
+        assert_eq!(t.entry_edge, ScreenEdge::Bottom);
     }
 
     #[test]

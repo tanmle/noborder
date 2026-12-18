@@ -119,6 +119,8 @@ export default function App() {
     origY: number;
   } | null>(null);
 
+  const [dragScale, setDragScale] = useState(CANVAS_SCALE);
+
   const canvasRef = useRef<HTMLDivElement>(null);
   const [canvasSize, setCanvasSize] = useState({ width: 380, height: 122 });
 
@@ -263,8 +265,8 @@ export default function App() {
 
   function onPointerMoveNode(e: React.PointerEvent) {
     if (!dragging || !state) return;
-    const dx = (e.clientX - dragging.startX) / CANVAS_SCALE;
-    const dy = (e.clientY - dragging.startY) / CANVAS_SCALE;
+    const dx = (e.clientX - dragging.startX) / dragScale;
+    const dy = (e.clientY - dragging.startY) / dragScale;
     setState({
       ...state,
       layout: {
@@ -388,26 +390,32 @@ export default function App() {
 
           <div className="canvas-mini" ref={canvasRef}>
             {(() => {
-              let minX = Infinity;
-              let minY = Infinity;
-              let maxX = -Infinity;
-              let maxY = -Infinity;
+              let minRawX = Infinity;
+              let minRawY = Infinity;
+              let maxRawX = -Infinity;
+              let maxRawY = -Infinity;
               for (const n of state.layout.nodes) {
                 const p = n.displays[0] ?? { width: 1920, height: 1080 };
-                const nw = Math.max(88, p.width * CANVAS_SCALE);
-                const nh = Math.max(54, p.height * CANVAS_SCALE);
-                const nx = n.offset_x * CANVAS_SCALE;
-                const ny = n.offset_y * CANVAS_SCALE;
-                minX = Math.min(minX, nx);
-                minY = Math.min(minY, ny);
-                maxX = Math.max(maxX, nx + nw);
-                maxY = Math.max(maxY, ny + nh);
+                minRawX = Math.min(minRawX, n.offset_x);
+                minRawY = Math.min(minRawY, n.offset_y);
+                maxRawX = Math.max(maxRawX, n.offset_x + p.width);
+                maxRawY = Math.max(maxRawY, n.offset_y + p.height);
               }
-              const originX = Number.isFinite(minX)
-                ? (canvasSize.width - (maxX - minX)) / 2 - minX
+              const spanW = Math.max(1, maxRawX - minRawX);
+              const spanH = Math.max(1, maxRawY - minRawY);
+              const scale = Math.min(
+                CANVAS_SCALE,
+                (canvasSize.width - 20) / spanW,
+                (canvasSize.height - 16) / spanH
+              );
+              if (!dragging && Math.abs(scale - dragScale) > 0.001) {
+                setTimeout(() => setDragScale(scale), 0);
+              }
+              const originX = Number.isFinite(minRawX)
+                ? (canvasSize.width - spanW * scale) / 2 - minRawX * scale
                 : 40;
-              const originY = Number.isFinite(minY)
-                ? (canvasSize.height - (maxY - minY)) / 2 - minY
+              const originY = Number.isFinite(minRawY)
+                ? (canvasSize.height - spanH * scale) / 2 - minRawY * scale
                 : 24;
 
               return state.layout.nodes.map((node) => {
@@ -416,10 +424,10 @@ export default function App() {
                   height: 1080,
                   scale_factor: 1,
                 };
-                const w = Math.max(88, primary.width * CANVAS_SCALE);
-                const h = Math.max(54, primary.height * CANVAS_SCALE);
-                const left = originX + node.offset_x * CANVAS_SCALE;
-                const top = originY + node.offset_y * CANVAS_SCALE;
+                const w = Math.max(72, primary.width * scale);
+                const h = Math.max(42, primary.height * scale);
+                const left = originX + node.offset_x * scale;
+                const top = originY + node.offset_y * scale;
                 const isSelf = node.peer_id === state.self_id;
                 const isActive = node.peer_id === state.active_peer_id;
 
@@ -646,7 +654,7 @@ export default function App() {
 
       {/* Compact Footer */}
       <footer className="compact-footer">
-        <span>v0.3.1 · Tray-first</span>
+        <span>v0.3.2 · Tray-first</span>
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
           {updateInfo && !updateInfo.has_update && (
             <span style={{ color: "var(--ok)" }}>Up to date</span>
