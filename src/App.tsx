@@ -68,10 +68,18 @@ interface UpdateInfo {
   message: string;
 }
 
+interface PendingPair {
+  peer_id: string;
+  name: string;
+  os: "Windows" | "MacOS" | "Linux";
+  addr: string;
+}
+
 interface DashboardState {
   self_id: string;
   self_name: string;
   self_os: "Windows" | "MacOS" | "Linux";
+  local_ip: string | null;
   pin: string;
   port: number;
   has_permissions: boolean;
@@ -82,6 +90,7 @@ interface DashboardState {
   };
   discovered: DiscoveredPeer[];
   peers: PeerStatus[];
+  pending_pairs: PendingPair[];
   settings: AppSettings;
 }
 
@@ -115,21 +124,34 @@ export default function App() {
     };
   }, []);
 
-  async function handlePair(addr: string) {
-    if (!addr || !pairPin) {
-      setPairStatus("Enter target IP:port and 6-digit PIN");
+  async function handlePair(rawAddr: string) {
+    const trimmed = rawAddr.trim();
+    if (!trimmed) {
+      setPairStatus("Enter target IP (e.g. 192.168.1.25)");
       return;
     }
-    setPairStatus("Connecting via QUIC + TLS 1.3...");
+    const addr = trimmed.includes(":") ? trimmed : `${trimmed}:29483`;
+    const pin = pairPin.trim() ? pairPin.trim() : null;
+    setPairStatus(
+      pin ? "Connecting with PIN..." : "Waiting for approval on target machine..."
+    );
     try {
-      await invoke("pair_peer", { addr, pin: pairPin });
-      setPairStatus("Paired!");
+      await invoke("pair_peer", { addr, pin });
+      setPairStatus("Connected!");
       setPairPin("");
       const fresh = await invoke<DashboardState>("get_dashboard_state");
       setState(fresh);
     } catch (err) {
       setPairStatus(String(err));
     }
+  }
+
+  async function handleRespondPair(peerId: string, accept: boolean) {
+    const updated = await invoke<DashboardState>("respond_to_pair", {
+      peerId,
+      accept,
+    });
+    setState(updated);
   }
 
   async function handleRegenPin() {
@@ -238,23 +260,63 @@ export default function App() {
             </button>
           </div>
           <div className="peer-sub">
-            Listening on QUIC UDP :{state.port} · TLS 1.3
+            {state.local_ip
+              ? `LAN: ${state.local_ip}:${state.port}`
+              : `Listening on UDP :${state.port}`}{" "}
+            · TLS 1.3
           </div>
         </div>
 
+        {state.pending_pairs.length > 0 && (
+          <div
+            className="card"
+            style={{ borderColor: "rgba(56, 189, 248, 0.5)" }}
+          >
+            <div className="card-title">
+              <span>Incoming Connection Request</span>
+            </div>
+            {state.pending_pairs.map((req) => (
+              <div
+                key={req.peer_id}
+                style={{ display: "flex", flexDirection: "column", gap: 8 }}
+              >
+                <div className="peer-meta">
+                  <span className="peer-name">{req.name}</span>
+                  <span className="peer-sub">
+                    {req.os} · {req.addr}
+                  </span>
+                </div>
+                <div style={{ display: "flex", gap: 6 }}>
+                  <button
+                    className="btn btn-primary"
+                    style={{ flex: 1, justifyContent: "center" }}
+                    onClick={() => handleRespondPair(req.peer_id, true)}
+                  >
+                    Allow
+                  </button>
+                  <button
+                    className="btn"
+                    style={{ flex: 1, justifyContent: "center" }}
+                    onClick={() => handleRespondPair(req.peer_id, false)}
+                  >
+                    Deny
+                  </button>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
         <div className="card">
           <div className="card-title">
-            <span>Pair Device</span>
+            <span>Nearby Devices ({state.discovered.length})</span>
             <Wifi size={14} />
           </div>
-          <input
-            className="input-inline"
-            placeholder="6-digit PIN from target machine"
-            value={pairPin}
-            onChange={(e) => setPairPin(e.target.value)}
-            maxLength={6}
-          />
-          {state.discovered.length > 0 && (
+          {state.discovered.length === 0 ? (
+            <div className="peer-sub">
+              Scanning LAN for NoBorder devices...
+            </div>
+          ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
               {state.discovered.map((d) => (
                 <div key={d.peer_id} className="peer-row">
@@ -268,7 +330,7 @@ export default function App() {
                     className="btn btn-primary"
                     onClick={() => handlePair(`${d.addr}:${d.port}`)}
                   >
-                    Pair
+                    Connect
                   </button>
                 </div>
               ))}
@@ -277,7 +339,7 @@ export default function App() {
           <div style={{ display: "flex", gap: 6 }}>
             <input
               className="input-inline"
-              placeholder="Manual IP:29483"
+              placeholder="Manual IP (e.g. 192.168.1.25)"
               value={manualAddr}
               onChange={(e) => setManualAddr(e.target.value)}
             />
@@ -285,6 +347,13 @@ export default function App() {
               <Plus size={14} />
             </button>
           </div>
+          <input
+            className="input-inline"
+            placeholder="Optional 6-digit PIN (blank = 1-click approve)"
+            value={pairPin}
+            onChange={(e) => setPairPin(e.target.value)}
+            maxLength={6}
+          />
           {pairStatus && <div className="peer-sub">{pairStatus}</div>}
         </div>
 
@@ -352,7 +421,7 @@ export default function App() {
         <div className="card">
           <div className="card-title">
             <span>Updates</span>
-            <span className="peer-sub">v0.1.0</span>
+            <span className="peer-sub">v0.1.1</span>
           </div>
           <button
             className="btn"

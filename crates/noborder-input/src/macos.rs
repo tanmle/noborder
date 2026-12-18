@@ -137,6 +137,24 @@ pub fn start_capture(
                                 modifiers: flags_to_modifiers(flags),
                             });
                         }
+                        CGEventType::FlagsChanged => {
+                            let code = event.get_integer_value_field(EventField::KEYBOARD_EVENT_KEYCODE) as u16;
+                            let flags = event.get_flags();
+                            let mods = flags_to_modifiers(flags);
+                            let key = mac_keycode_to_keycode(code);
+                            let pressed = match key {
+                                KeyCode::ShiftLeft | KeyCode::ShiftRight => mods.shift,
+                                KeyCode::ControlLeft | KeyCode::ControlRight => mods.ctrl,
+                                KeyCode::AltLeft | KeyCode::AltRight => mods.alt,
+                                KeyCode::MetaLeft | KeyCode::MetaRight => mods.meta,
+                                _ => false,
+                            };
+                            let _ = tx.send(LocalInputEvent::Key {
+                                key,
+                                pressed,
+                                modifiers: mods,
+                            });
+                        }
                         _ => {}
                     }
 
@@ -232,7 +250,7 @@ pub fn inject_mouse_scroll(dx: f32, dy: f32, _is_pixel: bool) {
     }
 }
 
-pub fn inject_key(key: KeyCode, pressed: bool) {
+pub fn inject_key(key: KeyCode, pressed: bool, modifiers: Modifiers) {
     let Some(mac_code) = keycode_to_mac(key) else {
         return;
     };
@@ -240,6 +258,20 @@ pub fn inject_key(key: KeyCode, pressed: bool) {
         return;
     };
     if let Ok(ev) = CGEvent::new_keyboard_event(src, mac_code, pressed) {
+        let mut flags = CGEventFlags::CGEventFlagNull;
+        if modifiers.shift {
+            flags |= CGEventFlags::CGEventFlagShift;
+        }
+        if modifiers.ctrl {
+            flags |= CGEventFlags::CGEventFlagControl;
+        }
+        if modifiers.alt {
+            flags |= CGEventFlags::CGEventFlagAlternate;
+        }
+        if modifiers.meta {
+            flags |= CGEventFlags::CGEventFlagCommand;
+        }
+        ev.set_flags(flags);
         ev.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, NOBORDER_EVENT_TAG as i64);
         ev.post(CGEventTapLocation::HID);
     }

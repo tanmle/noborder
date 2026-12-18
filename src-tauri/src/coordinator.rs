@@ -12,14 +12,18 @@ use noborder_core::{
 };
 use noborder_input::{
     get_displays, has_input_permissions, inject_key, inject_mouse_button, inject_mouse_move_abs,
-    inject_mouse_move_delta, inject_mouse_scroll, start_capture, LocalInputEvent,
+    inject_mouse_move_delta, inject_mouse_scroll, release_all_modifiers, start_capture,
+    LocalInputEvent,
 };
-use noborder_net::{DiscoveredPeer, MdnsDiscovery, NetEvent, NetNode, DEFAULT_PORT};
+use noborder_net::{
+    get_primary_lan_ip, DiscoveredPeer, MdnsDiscovery, NetEvent, NetNode, DEFAULT_PORT,
+};
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
 use tokio::sync::mpsc;
 use tracing::{info, warn};
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
@@ -45,6 +49,12 @@ impl Default for AppSettings {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedState {
+    self_id: Uuid,
+    trusted_peers: Vec<Uuid>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PeerStatusDto {
     pub peer_id: String,
@@ -56,10 +66,19 @@ pub struct PeerStatusDto {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct PendingPairDto {
+    pub peer_id: String,
+    pub name: String,
+    pub os: OsKind,
+    pub addr: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct DashboardStateDto {
     pub self_id: String,
     pub self_name: String,
     pub self_os: OsKind,
+    pub local_ip: Option<String>,
     pub pin: String,
     pub port: u16,
     pub has_permissions: bool,
@@ -67,6 +86,7 @@ pub struct DashboardStateDto {
     pub layout: VirtualLayout,
     pub discovered: Vec<DiscoveredPeer>,
     pub peers: Vec<PeerStatusDto>,
+    pub pending_pairs: Vec<PendingPairDto>,
     pub settings: AppSettings,
 }
 
@@ -80,33 +100,52 @@ pub struct Coordinator {
     settings: Arc<RwLock<AppSettings>>,
     discovered: Arc<RwLock<Vec<DiscoveredPeer>>>,
     peer_statuses: Arc<RwLock<HashMap<PeerId, PeerStatusDto>>>,
+    pending_pairs: Arc<RwLock<Vec<PendingPairDto>>>,
     active_peer: Arc<RwLock<PeerId>>,
+    remote_cursor: Arc<RwLock<(f32, f32)>>,
     swallow_local: Arc<AtomicBool>,
     seq: AtomicU32,
     port: u16,
+    state_path: PathBuf,
 }
 
 impl Coordinator {
     pub async fn init(app: AppHandle) -> Result<Arc<Self>> {
-        let self_id = PeerId::new();
+        let state_dir = dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("NoBorder");
+        let _ = std::fs::create_dir_all(&state_dir);
+        let state_path = state_dir.join("state.json");
+
+        let (self_id, trusted_set) = load_persisted_state(&state_path);
         let settings = AppSettings::default();
         let displays = get_displays();
         let self_os = OsKind::current();
 
         let (net_tx, mut net_rx) = mpsc::unbounded_channel::<NetEvent>();
-        let (net, port) = NetNode::start(
+        let (net, port) = match NetNode::start(
             self_id,
             settings.device_name.clone(),
             displays.clone(),
             DEFAULT_PORT,
-            HashSet::new(),
-            net_tx,
+            trusted_set,
+            net_tx.clone(),
         )
         .await
-        .or_else(|_| {
-            // Fallback to ephemeral port if 29483 is already in use
-            futures_fallback_port_error()
-        })?;
+        {
+            Ok(res) => res,
+            Err(_) => {
+                NetNode::start(
+                    self_id,
+                    settings.device_name.clone(),
+                    displays.clone(),
+                    0,
+                    HashSet::new(),
+                    net_tx,
+                )
+                .await?
+            }
+        };
 
         let (mdns_tx, mut mdns_rx) = mpsc::unbounded_channel::<Vec<DiscoveredPeer>>();
         let mdns = match MdnsDiscovery::start(
@@ -118,7 +157,7 @@ impl Coordinator {
         ) {
             Ok(m) => Some(m),
             Err(e) => {
-                warn!("mDNS discovery unavailable: {}", e);
+                warn!("Discovery unavailable: {}", e);
                 None
             }
         };
@@ -158,31 +197,45 @@ impl Coordinator {
             settings: Arc::new(RwLock::new(settings)),
             discovered: Arc::new(RwLock::new(Vec::new())),
             peer_statuses: Arc::new(RwLock::new(HashMap::new())),
+            pending_pairs: Arc::new(RwLock::new(Vec::new())),
             active_peer: Arc::new(RwLock::new(self_id)),
+            remote_cursor: Arc::new(RwLock::new((0.0, 0.0))),
             swallow_local,
             seq: AtomicU32::new(1),
             port,
+            state_path,
         });
 
-        // 1. mDNS updates
+        // 1. Discovery updates + auto-connect to already-trusted peers
         {
             let c = Arc::clone(&coord);
             let app_c = app.clone();
             tokio::spawn(async move {
                 while let Some(list) = mdns_rx.recv().await {
-                    *c.discovered.write() = list;
+                    *c.discovered.write() = list.clone();
+                    let trusted = c.net.trusted_peers();
+                    let connected = c.net.connected_peers();
+                    for d in &list {
+                        if trusted.contains(&d.peer_id) && !connected.contains(&d.peer_id) {
+                            let net_c = c.net.clone();
+                            let addr = SocketAddr::new(d.addr, d.port);
+                            tokio::spawn(async move {
+                                let _ = net_c.connect_and_pair(addr, None).await;
+                            });
+                        }
+                    }
                     let _ = app_c.emit("noborder://state", c.snapshot());
                 }
             });
         }
 
-        // 2. Local input -> edge crossing + remote forwarding
+        // 2. Local input -> edge crossing + non-blocking remote forwarding
         {
             let c = Arc::clone(&coord);
             let app_c = app.clone();
             tokio::spawn(async move {
                 while let Some(ev) = input_rx.recv().await {
-                    c.handle_local_input(ev, &app_c).await;
+                    c.handle_local_input(ev, &app_c);
                 }
             });
         }
@@ -193,7 +246,7 @@ impl Coordinator {
             let app_c = app.clone();
             tokio::spawn(async move {
                 while let Some(ev) = net_rx.recv().await {
-                    c.handle_net_event(ev, &app_c).await;
+                    c.handle_net_event(ev, &app_c);
                 }
             });
         }
@@ -235,6 +288,7 @@ impl Coordinator {
             self_id: self.self_id.0.to_string(),
             self_name: settings.device_name.clone(),
             self_os: OsKind::current(),
+            local_ip: get_primary_lan_ip(),
             pin: self.net.pin(),
             port: self.port,
             has_permissions: has_input_permissions(),
@@ -242,13 +296,21 @@ impl Coordinator {
             layout: self.layout.read().clone(),
             discovered: self.discovered.read().clone(),
             peers: self.peer_statuses.read().values().cloned().collect(),
+            pending_pairs: self.pending_pairs.read().clone(),
             settings,
         }
     }
 
-    pub async fn pair_with_peer(&self, addr: SocketAddr, pin: String) -> Result<String> {
-        let peer_id = self.net.connect_and_pair(addr, Some(pin)).await?;
+    pub async fn pair_with_peer(&self, addr: SocketAddr, pin: Option<String>) -> Result<String> {
+        let peer_id = self.net.connect_and_pair(addr, pin).await?;
         Ok(peer_id.0.to_string())
+    }
+
+    pub fn respond_to_pair(&self, peer_id: PeerId, accept: bool) {
+        self.pending_pairs
+            .write()
+            .retain(|p| p.peer_id != peer_id.0.to_string());
+        self.net.respond_to_pair(peer_id, accept);
     }
 
     pub fn move_layout_node(&self, peer_id: PeerId, offset_x: f32, offset_y: f32) {
@@ -272,7 +334,31 @@ impl Coordinator {
         Ok(())
     }
 
-    async fn handle_local_input(&self, ev: LocalInputEvent, app: &AppHandle) {
+    fn save_trusted(&self) {
+        let state = PersistedState {
+            self_id: self.self_id.0,
+            trusted_peers: self.net.trusted_peers().into_iter().map(|p| p.0).collect(),
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&state) {
+            let _ = std::fs::write(&self.state_path, json);
+        }
+    }
+
+    fn switch_back_to_self(&self, from_peer: PeerId, lx: Option<f32>, ly: Option<f32>, app: &AppHandle) {
+        *self.active_peer.write() = self.self_id;
+        self.swallow_local.store(false, Ordering::Relaxed);
+        release_all_modifiers();
+        if let (Some(x), Some(y)) = (lx, ly) {
+            inject_mouse_move_abs(x, y);
+        }
+        let net = self.net.clone();
+        tokio::spawn(async move {
+            let _ = net.send_control(from_peer, &ControlPacket::LeaveScreen).await;
+        });
+        let _ = app.emit("noborder://state", self.snapshot());
+    }
+
+    fn handle_local_input(&self, ev: LocalInputEvent, app: &AppHandle) {
         let active = *self.active_peer.read();
         let locked = self.settings.read().lock_to_current_screen;
 
@@ -281,36 +367,69 @@ impl Coordinator {
                 return;
             }
             if let LocalInputEvent::MouseMove { x, y, dx, dy } = ev {
-                let transition = self
-                    .layout
-                    .read()
-                    .check_edge_crossing(self.self_id, x, y, dx, dy);
-                if let Some(t) = transition {
+                let layout = self.layout.read();
+                if let Some(t) = layout.check_edge_crossing(self.self_id, x, y, dx, dy) {
+                    if let Some((rx, ry)) = layout.landing_coords(t.target_peer, t.entry_edge, t.pos_norm) {
+                        *self.remote_cursor.write() = (rx, ry);
+                    }
+                    drop(layout);
+
                     *self.active_peer.write() = t.target_peer;
                     self.swallow_local.store(true, Ordering::Relaxed);
-                    let _ = self
-                        .net
-                        .send_control(
-                            t.target_peer,
-                            &ControlPacket::EnterScreen {
-                                from_peer: self.self_id,
-                                edge: t.entry_edge,
-                                pos_norm: t.pos_norm,
-                            },
-                        )
-                        .await;
+                    let net = self.net.clone();
+                    let self_id = self.self_id;
+                    tokio::spawn(async move {
+                        let _ = net
+                            .send_control(
+                                t.target_peer,
+                                &ControlPacket::EnterScreen {
+                                    from_peer: self_id,
+                                    edge: t.entry_edge,
+                                    pos_norm: t.pos_norm,
+                                },
+                            )
+                            .await;
+                    });
                     let _ = app.emit("noborder://state", self.snapshot());
                 }
             }
             return;
         }
 
-        // Currently controlling a remote peer: forward input over QUIC
+        // Controlling a remote peer
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         match ev {
             LocalInputEvent::MouseMove { dx, dy, .. } => {
-                // Emergency return hotkey or edge-back could also be triggered;
-                // for now forward delta at full rate via unreliable QUIC datagram
+                if dx.abs() < 0.01 && dy.abs() < 0.01 {
+                    return;
+                }
+                let (rx, ry) = *self.remote_cursor.read();
+                let layout = self.layout.read();
+
+                // Check if remote cursor crossed back into our screen (or another peer)
+                if let Some(t) = layout.check_edge_crossing(active, rx, ry, dx, dy) {
+                    if t.target_peer == self.self_id {
+                        let landing = layout.landing_coords(self.self_id, t.entry_edge, t.pos_norm);
+                        drop(layout);
+                        self.switch_back_to_self(
+                            active,
+                            landing.map(|p| p.0),
+                            landing.map(|p| p.1),
+                            app,
+                        );
+                        return;
+                    }
+                }
+
+                // Clamp remote_cursor inside active peer's bounds
+                if let Some(node) = layout.nodes.iter().find(|n| n.peer_id == active) {
+                    let (min_x, min_y, max_x, max_y) = node.bounds();
+                    let nx = (node.offset_x + rx + dx).clamp(min_x, max_x - 1.0) - node.offset_x;
+                    let ny = (node.offset_y + ry + dy).clamp(min_y, max_y - 1.0) - node.offset_y;
+                    *self.remote_cursor.write() = (nx, ny);
+                }
+                drop(layout);
+
                 let _ = self
                     .net
                     .send_datagram(active, &DatagramPacket::MouseMoveDelta { seq, dx, dy });
@@ -321,50 +440,71 @@ impl Coordinator {
                     .send_datagram(active, &DatagramPacket::MouseScroll { seq, dx, dy, is_pixel });
             }
             LocalInputEvent::MouseButton { button, pressed } => {
-                let _ = self
-                    .net
-                    .send_control(active, &ControlPacket::MouseButton { button, pressed })
-                    .await;
+                let net = self.net.clone();
+                tokio::spawn(async move {
+                    let _ = net
+                        .send_control(active, &ControlPacket::MouseButton { button, pressed })
+                        .await;
+                });
             }
             LocalInputEvent::Key {
                 key,
                 pressed,
                 modifiers,
             } => {
-                // Ctrl+Alt+Esc (or Cmd+Option+Esc) failsafe returns control to local machine immediately
+                // Ctrl+Alt+Esc failsafe returns control to local machine immediately
                 if pressed
                     && key == noborder_core::KeyCode::Escape
                     && modifiers.ctrl
                     && modifiers.alt
                 {
-                    *self.active_peer.write() = self.self_id;
-                    self.swallow_local.store(false, Ordering::Relaxed);
-                    let _ = self
-                        .net
-                        .send_control(active, &ControlPacket::LeaveScreen)
-                        .await;
-                    let _ = app.emit("noborder://state", self.snapshot());
+                    self.switch_back_to_self(active, None, None, app);
                     return;
                 }
 
-                let _ = self
-                    .net
-                    .send_control(
-                        active,
-                        &ControlPacket::KeyEvent {
-                            key,
-                            pressed,
-                            modifiers,
-                            source_os: OsKind::current(),
-                        },
-                    )
-                    .await;
+                let net = self.net.clone();
+                tokio::spawn(async move {
+                    let _ = net
+                        .send_control(
+                            active,
+                            &ControlPacket::KeyEvent {
+                                key,
+                                pressed,
+                                modifiers,
+                                source_os: OsKind::current(),
+                            },
+                        )
+                        .await;
+                });
             }
         }
     }
 
-    async fn handle_net_event(&self, ev: NetEvent, app: &AppHandle) {
+    fn handle_net_event(&self, ev: NetEvent, app: &AppHandle) {
         match ev {
+            NetEvent::IncomingPairRequest {
+                peer_id,
+                name,
+                os,
+                addr,
+            } => {
+                let mut list = self.pending_pairs.write();
+                let pid_str = peer_id.0.to_string();
+                if !list.iter().any(|p| p.peer_id == pid_str) {
+                    list.push(PendingPairDto {
+                        peer_id: pid_str,
+                        name,
+                        os,
+                        addr: addr.to_string(),
+                    });
+                }
+                drop(list);
+                let _ = app.emit("noborder://state", self.snapshot());
+            }
+            NetEvent::PairSuccess { .. } => {
+                self.save_trusted();
+                let _ = app.emit("noborder://state", self.snapshot());
+            }
             NetEvent::PeerConnected {
                 peer_id,
                 name,
@@ -397,6 +537,7 @@ impl Coordinator {
                 if *self.active_peer.read() == peer_id {
                     *self.active_peer.write() = self.self_id;
                     self.swallow_local.store(false, Ordering::Relaxed);
+                    release_all_modifiers();
                 }
                 if let Some(st) = self.peer_statuses.write().get_mut(&peer_id) {
                     st.connected = false;
@@ -428,6 +569,7 @@ impl Coordinator {
                 ControlPacket::LeaveScreen => {
                     *self.active_peer.write() = self.self_id;
                     self.swallow_local.store(false, Ordering::Relaxed);
+                    release_all_modifiers();
                     let _ = app.emit("noborder://state", self.snapshot());
                 }
                 ControlPacket::MouseButton { button, pressed } => {
@@ -440,9 +582,9 @@ impl Coordinator {
                     source_os,
                 } => {
                     let swap = self.settings.read().swap_cmd_ctrl;
-                    let (mapped_key, _) =
+                    let (mapped_key, mapped_mods) =
                         translate_key_for_os(key, modifiers, source_os, OsKind::current(), swap);
-                    inject_key(mapped_key, pressed);
+                    inject_key(mapped_key, pressed, mapped_mods);
                 }
                 ControlPacket::ClipboardText { text, .. } => {
                     if self.settings.read().sync_clipboard {
@@ -481,6 +623,14 @@ impl Coordinator {
     }
 }
 
-fn futures_fallback_port_error() -> Result<(NetNode, u16)> {
-    Err(anyhow::anyhow!("Default port {} busy", DEFAULT_PORT))
+fn load_persisted_state(path: &PathBuf) -> (PeerId, HashSet<PeerId>) {
+    if let Ok(raw) = std::fs::read_to_string(path) {
+        if let Ok(st) = serde_json::from_str::<PersistedState>(&raw) {
+            return (
+                PeerId(st.self_id),
+                st.trusted_peers.into_iter().map(PeerId).collect(),
+            );
+        }
+    }
+    (PeerId::new(), HashSet::new())
 }

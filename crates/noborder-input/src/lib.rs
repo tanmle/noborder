@@ -104,9 +104,28 @@ pub fn inject_mouse_scroll(dx: f32, dy: f32, is_pixel: bool) {
     macos::inject_mouse_scroll(dx, dy, is_pixel);
 }
 
-pub fn inject_key(key: KeyCode, pressed: bool) {
+pub fn inject_key(key: KeyCode, pressed: bool, modifiers: Modifiers) {
     #[cfg(target_os = "windows")]
-    windows::inject_key(key, pressed);
+    {
+        let _ = modifiers;
+        windows::inject_key(key, pressed);
+    }
     #[cfg(target_os = "macos")]
-    macos::inject_key(key, pressed);
+    macos::inject_key(key, pressed, modifiers);
+}
+
+pub fn release_all_modifiers() {
+    let empty = Modifiers::default();
+    for key in [
+        KeyCode::ShiftLeft,
+        KeyCode::ShiftRight,
+        KeyCode::ControlLeft,
+        KeyCode::ControlRight,
+        KeyCode::AltLeft,
+        KeyCode::AltRight,
+        KeyCode::MetaLeft,
+        KeyCode::MetaRight,
+    ] {
+        inject_key(key, false, empty);
+    }
 }

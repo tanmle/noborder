@@ -27,7 +27,7 @@ fn get_dashboard_state(state: State<'_, AppState>) -> DashboardStateDto {
 async fn pair_peer(
     state: State<'_, AppState>,
     addr: String,
-    pin: String,
+    pin: Option<String>,
 ) -> Result<String, String> {
     let sock: SocketAddr = addr.parse().map_err(|e| format!("Invalid address: {}", e))?;
     state
@@ -35,6 +35,17 @@ async fn pair_peer(
         .pair_with_peer(sock, pin)
         .await
         .map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+fn respond_to_pair(
+    state: State<'_, AppState>,
+    peer_id: String,
+    accept: bool,
+) -> Result<DashboardStateDto, String> {
+    let uuid = Uuid::parse_str(&peer_id).map_err(|e| e.to_string())?;
+    state.coord.respond_to_pair(PeerId(uuid), accept);
+    Ok(state.coord.snapshot())
 }
 
 #[tauri::command]
@@ -127,6 +138,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_dashboard_state,
             pair_peer,
+            respond_to_pair,
             move_layout_node,
             update_settings,
             regenerate_pin,

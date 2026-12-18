@@ -64,10 +64,11 @@ unsafe extern "system" fn monitor_enum_proc(
         let scale = (dpi_x as f32 / 96.0).max(1.0);
 
         let r = info.monitorInfo.rcMonitor;
-        let w = (r.right - r.left) as f32 / scale;
-        let h = (r.bottom - r.top) as f32 / scale;
-        let x = r.left as f32 / scale;
-        let y = r.top as f32 / scale;
+        // WH_MOUSE_LL and SetCursorPos operate in virtual screen coordinates matching rcMonitor directly.
+        let w = (r.right - r.left) as f32;
+        let h = (r.bottom - r.top) as f32;
+        let x = r.left as f32;
+        let y = r.top as f32;
 
         let name_len = info
             .szDevice
@@ -146,7 +147,13 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
                     } else {
                         (0.0, 0.0)
                     };
-                    if !swallow {
+                    if swallow {
+                        // Re-center hidden cursor so physical screen edges never clamp remote movement
+                        let cx = GetSystemMetrics(SM_CXSCREEN) / 2;
+                        let cy = GetSystemMetrics(SM_CYSCREEN) / 2;
+                        SetCursorPos(cx, cy);
+                        *last = Some((cx, cy));
+                    } else {
                         *last = Some((ms.pt.x, ms.pt.y));
                     }
                     let _ = state.tx.send(LocalInputEvent::MouseMove {
