@@ -183,6 +183,12 @@ pub fn run() {
             check_for_updates,
             install_update,
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running NoBorder");
+        .build(tauri::generate_context!())
+        .expect("error while building NoBorder")
+        .run(|_app, event| {
+            if let tauri::RunEvent::Exit = event {
+                noborder_input::stop_capture();
+                noborder_input::release_all_modifiers();
+            }
+        });
 }

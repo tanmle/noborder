@@ -83,6 +83,11 @@ pub fn start_capture(
     }
 }
 
+pub fn stop_capture() {
+    #[cfg(target_os = "macos")]
+    macos::stop_capture();
+}
+
 pub fn inject_mouse_move_delta(dx: f32, dy: f32) {
     #[cfg(target_os = "windows")]
     windows::inject_mouse_move_delta(dx, dy);

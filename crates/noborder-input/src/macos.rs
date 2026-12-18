@@ -22,6 +22,15 @@ use tracing::{error, info};
 use crate::{LocalInputEvent, NOBORDER_EVENT_TAG};
 
 static LAST_INJECTED_POS: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
+static TAP_RUN_LOOP: Mutex<Option<CFRunLoop>> = Mutex::new(None);
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+pub fn stop_capture() {
+    STOP_REQUESTED.store(true, Ordering::SeqCst);
+    if let Some(rl) = TAP_RUN_LOOP.lock().take() {
+        rl.stop();
+    }
+}
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
@@ -89,13 +98,20 @@ pub fn start_capture(
     swallow_events: Arc<AtomicBool>,
     tx: mpsc::UnboundedSender<LocalInputEvent>,
 ) -> Result<()> {
+    STOP_REQUESTED.store(false, Ordering::SeqCst);
     // Never pop the macOS system modal automatically on startup; the UI banner
     // lets the user trigger `request_input_permissions()` when needed.
     std::thread::Builder::new()
         .name("noborder-mac-tap".into())
         .spawn(move || {
             while !has_input_permissions() {
+                if STOP_REQUESTED.load(Ordering::SeqCst) {
+                    return;
+                }
                 std::thread::sleep(Duration::from_secs(2));
+            }
+            if STOP_REQUESTED.load(Ordering::SeqCst) {
+                return;
             }
 
             let events_of_interest = vec![
@@ -116,11 +132,14 @@ pub fn start_capture(
             ];
 
             let res = CGEventTap::with_enabled(
-                CGEventTapLocation::HID,
+                CGEventTapLocation::Session,
                 CGEventTapPlacement::HeadInsertEventTap,
                 CGEventTapOptions::Default,
                 events_of_interest,
                 move |_proxy, etype, event| {
+                    if STOP_REQUESTED.load(Ordering::Relaxed) {
+                        return CallbackResult::Keep;
+                    }
                     let user_data = event.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA);
                     if user_data == NOBORDER_EVENT_TAG as i64 {
                         return CallbackResult::Keep;
@@ -206,8 +225,12 @@ pub fn start_capture(
                     }
                 },
                 || {
+                    *TAP_RUN_LOOP.lock() = Some(CFRunLoop::get_current());
                     info!("macOS CGEventTap active");
-                    CFRunLoop::run_current();
+                    if !STOP_REQUESTED.load(Ordering::SeqCst) {
+                        CFRunLoop::run_current();
+                    }
+                    *TAP_RUN_LOOP.lock() = None;
                 },
             );
 
