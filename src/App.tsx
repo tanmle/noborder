@@ -121,9 +121,15 @@ export default function App() {
   } | null>(null);
 
   const canvasRef = useRef<HTMLDivElement>(null);
+  const [canvasSize, setCanvasSize] = useState({ width: 760, height: 600 });
 
   useEffect(() => {
-    invoke<DashboardState>("get_dashboard_state").then(setState).catch(console.error);
+    const refresh = () =>
+      invoke<DashboardState>("get_dashboard_state").then(setState).catch(console.error);
+    refresh();
+    const timer = window.setInterval(refresh, 2000);
+    window.addEventListener("focus", refresh);
+
     const unlistenState = listen<DashboardState>("noborder://state", (e) => {
       setState(e.payload);
     });
@@ -134,10 +140,27 @@ export default function App() {
       }
     );
     return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("focus", refresh);
       unlistenState.then((fn) => fn());
       unlistenProg.then((fn) => fn());
     };
   }, []);
+
+  useEffect(() => {
+    const el = canvasRef.current;
+    if (!el) return;
+    const update = () => {
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        setCanvasSize({ width: r.width, height: r.height });
+      }
+    };
+    update();
+    const ro = new ResizeObserver(update);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, [state !== null]);
 
   async function handlePair(rawAddr: string) {
     const trimmed = rawAddr.trim();
@@ -475,7 +498,7 @@ export default function App() {
         <div className="card">
           <div className="card-title">
             <span>Updates</span>
-            <span className="peer-sub">v0.2.0</span>
+            <span className="peer-sub">v0.2.1</span>
           </div>
           <button
             className="btn"
@@ -560,49 +583,73 @@ export default function App() {
         </header>
 
         <div className="canvas-wrap" ref={canvasRef}>
-          {state.layout.nodes.map((node) => {
-            const primary = node.displays[0] ?? {
-              width: 1920,
-              height: 1080,
-              scale_factor: 1,
-            };
-            const w = Math.max(150, primary.width * CANVAS_SCALE);
-            const h = Math.max(96, primary.height * CANVAS_SCALE);
-            const left = 120 + node.offset_x * CANVAS_SCALE;
-            const top = 160 + node.offset_y * CANVAS_SCALE;
-            const isSelf = node.peer_id === state.self_id;
-            const isActive = node.peer_id === state.active_peer_id;
+          {(() => {
+            let minX = Infinity;
+            let minY = Infinity;
+            let maxX = -Infinity;
+            let maxY = -Infinity;
+            for (const n of state.layout.nodes) {
+              const p = n.displays[0] ?? { width: 1920, height: 1080 };
+              const nw = Math.max(150, p.width * CANVAS_SCALE);
+              const nh = Math.max(96, p.height * CANVAS_SCALE);
+              const nx = n.offset_x * CANVAS_SCALE;
+              const ny = n.offset_y * CANVAS_SCALE;
+              minX = Math.min(minX, nx);
+              minY = Math.min(minY, ny);
+              maxX = Math.max(maxX, nx + nw);
+              maxY = Math.max(maxY, ny + nh);
+            }
+            const originX = Number.isFinite(minX)
+              ? (canvasSize.width - (maxX - minX)) / 2 - minX
+              : 120;
+            const originY = Number.isFinite(minY)
+              ? (canvasSize.height - (maxY - minY)) / 2 - minY
+              : 160;
 
-            return (
-              <div
-                key={node.peer_id}
-                className={`monitor-node ${isSelf ? "self-node" : ""} ${
-                  isActive ? "active-cursor" : ""
-                }`}
-                style={{ width: w, height: h, left, top }}
-                onPointerDown={(e) => onPointerDownNode(e, node)}
-                onPointerMove={onPointerMoveNode}
-                onPointerUp={onPointerUpNode}
-              >
+            return state.layout.nodes.map((node) => {
+              const primary = node.displays[0] ?? {
+                width: 1920,
+                height: 1080,
+                scale_factor: 1,
+              };
+              const w = Math.max(150, primary.width * CANVAS_SCALE);
+              const h = Math.max(96, primary.height * CANVAS_SCALE);
+              const left = originX + node.offset_x * CANVAS_SCALE;
+              const top = originY + node.offset_y * CANVAS_SCALE;
+              const isSelf = node.peer_id === state.self_id;
+              const isActive = node.peer_id === state.active_peer_id;
+
+              return (
                 <div
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    alignItems: "center",
-                  }}
+                  key={node.peer_id}
+                  className={`monitor-node ${isSelf ? "self-node" : ""} ${
+                    isActive ? "active-cursor" : ""
+                  }`}
+                  style={{ width: w, height: h, left, top }}
+                  onPointerDown={(e) => onPointerDownNode(e, node)}
+                  onPointerMove={onPointerMoveNode}
+                  onPointerUp={onPointerUpNode}
                 >
-                  <span style={{ fontSize: 13, fontWeight: 600 }}>
-                    {node.name} {isSelf ? "(You)" : ""}
-                  </span>
-                  <Laptop size={14} color="#9ca3af" />
+                  <div
+                    style={{
+                      display: "flex",
+                      justifyContent: "space-between",
+                      alignItems: "center",
+                    }}
+                  >
+                    <span style={{ fontSize: 13, fontWeight: 600 }}>
+                      {node.name} {isSelf ? "(You)" : ""}
+                    </span>
+                    <Laptop size={14} color="#9ca3af" />
+                  </div>
+                  <div className="peer-sub">
+                    {node.os} · {Math.round(primary.width)}×
+                    {Math.round(primary.height)} @{primary.scale_factor}x
+                  </div>
                 </div>
-                <div className="peer-sub">
-                  {node.os} · {Math.round(primary.width)}×
-                  {Math.round(primary.height)} @{primary.scale_factor}x
-                </div>
-              </div>
-            );
-          })}
+              );
+            });
+          })()}
         </div>
       </main>
     </div>
