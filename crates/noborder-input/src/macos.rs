@@ -83,11 +83,8 @@ pub fn start_capture(
     swallow_events: Arc<AtomicBool>,
     tx: mpsc::UnboundedSender<LocalInputEvent>,
 ) -> Result<()> {
-    // Only prompt once at launch if Accessibility isn't granted yet
-    if !has_input_permissions() {
-        let _ = request_input_permissions();
-    }
-
+    // Never pop the macOS system modal automatically on startup; the UI banner
+    // lets the user trigger `request_input_permissions()` when needed.
     std::thread::Builder::new()
         .name("noborder-mac-tap".into())
         .spawn(move || {

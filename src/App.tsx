@@ -508,7 +508,7 @@ export default function App() {
         <div className="card">
           <div className="card-title">
             <span>Updates</span>
-            <span className="peer-sub">v0.2.6</span>
+            <span className="peer-sub">v0.2.7</span>
           </div>
           <button
             className="btn"
@@ -572,8 +572,8 @@ export default function App() {
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
               <AlertTriangle size={15} />
               <span>
-                macOS Accessibility & Input Monitoring permissions required in
-                System Settings → Privacy & Security.
+                macOS Accessibility permission required (if already enabled for an
+                older build, remove & re-add NoBorder with &ldquo;-&rdquo; in Privacy &amp; Security).
               </span>
             </div>
             <button className="btn btn-primary" onClick={handleRequestPermissions}>
