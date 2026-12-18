@@ -123,6 +123,26 @@ impl VirtualLayout {
         self.move_node(sender, sx - dx, sy - dy);
     }
 
+    /// Resets `self_id` to `(0, 0)` and arranges all other peers cleanly side-by-side.
+    pub fn auto_arrange(&mut self, self_id: PeerId) {
+        if let Some(me) = self.nodes.iter_mut().find(|n| n.peer_id == self_id) {
+            me.offset_x = 0.0;
+            me.offset_y = 0.0;
+        }
+        let mut cursor_x = self.node(self_id).map(|n| n.bounds().2).unwrap_or(0.0);
+        let top_y = self.node(self_id).map(|n| n.bounds().1).unwrap_or(0.0);
+        for node in &mut self.nodes {
+            if node.peer_id == self_id {
+                continue;
+            }
+            let rel_min_x = node.bounds().0 - node.offset_x;
+            let rel_min_y = node.bounds().1 - node.offset_y;
+            node.offset_x = cursor_x - rel_min_x;
+            node.offset_y = top_y - rel_min_y;
+            cursor_x = node.bounds().2;
+        }
+    }
+
     /// Snaps a freshly dragged node flush against the closest edge of another
     /// node, guaranteeing a shared border (otherwise the cursor can never cross).
     pub fn snap_node(&mut self, peer_id: PeerId) {

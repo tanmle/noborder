@@ -197,6 +197,11 @@ export default function App() {
     setState((prev) => (prev ? { ...prev, pin: newPin } : prev));
   }
 
+  async function handleArrange() {
+    const updated = await invoke<DashboardState>("arrange_layout");
+    setState(updated);
+  }
+
   async function handleToggleSetting(key: keyof AppSettings, value: boolean) {
     if (!state) return;
     const nextSettings = { ...state.settings, [key]: value };
@@ -498,7 +503,7 @@ export default function App() {
         <div className="card">
           <div className="card-title">
             <span>Updates</span>
-            <span className="peer-sub">v0.2.1</span>
+            <span className="peer-sub">v0.2.2</span>
           </div>
           <button
             className="btn"
@@ -575,11 +580,16 @@ export default function App() {
               Ctrl+Alt+Esc
             </span>
           </div>
-          <span className="badge">
-            Active:{" "}
-            {state.layout.nodes.find((n) => n.peer_id === state.active_peer_id)
-              ?.name ?? state.self_name}
-          </span>
+          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <button className="btn" onClick={handleArrange}>
+              Arrange
+            </button>
+            <span className="badge">
+              Active:{" "}
+              {state.layout.nodes.find((n) => n.peer_id === state.active_peer_id)
+                ?.name ?? state.self_name}
+            </span>
+          </div>
         </header>
 
         <div className="canvas-wrap" ref={canvasRef}>

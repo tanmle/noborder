@@ -333,10 +333,22 @@ impl Coordinator {
     }
 
     pub fn move_layout_node(&self, peer_id: PeerId, offset_x: f32, offset_y: f32) {
-        let syncs: Vec<(PeerId, f32, f32)> = {
+        {
             let mut layout = self.layout.write();
             layout.move_node(peer_id, offset_x, offset_y);
             layout.snap_node(peer_id);
+        }
+        self.broadcast_layout_sync();
+    }
+
+    pub fn arrange_layout(&self) {
+        self.layout.write().auto_arrange(self.self_id);
+        self.broadcast_layout_sync();
+    }
+
+    fn broadcast_layout_sync(&self) {
+        let syncs: Vec<(PeerId, f32, f32)> = {
+            let layout = self.layout.read();
             self.net
                 .connected_peers()
                 .into_iter()
@@ -574,6 +586,13 @@ impl Coordinator {
                         addr: Some(addr.to_string()),
                     },
                 );
+                if self.self_id.0 < peer_id.0 {
+                    if let Some((dx, dy)) = self.layout.read().peer_delta(self.self_id, peer_id) {
+                        let _ = self
+                            .net
+                            .send_control(peer_id, ControlPacket::LayoutSync { dx, dy });
+                    }
+                }
                 let _ = app.emit("noborder://state", self.snapshot());
             }
             NetEvent::PeerDisconnected {

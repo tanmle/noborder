@@ -73,6 +73,12 @@ fn move_layout_node(
 }
 
 #[tauri::command]
+fn arrange_layout(state: State<'_, AppState>) -> DashboardStateDto {
+    state.coord.arrange_layout();
+    state.coord.snapshot()
+}
+
+#[tauri::command]
 fn update_settings(
     state: State<'_, AppState>,
     settings: AppSettings,
@@ -155,6 +161,7 @@ pub fn run() {
             disconnect_peer,
             respond_to_pair,
             move_layout_node,
+            arrange_layout,
             update_settings,
             regenerate_pin,
             send_file_to_peer,
