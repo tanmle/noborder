@@ -398,6 +398,7 @@ impl Coordinator {
     fn return_home(&self, landing: Option<(f32, f32)>) {
         let prev = self.router.write().reset_to_local(self.now_ms());
         self.swallow_local.store(false, Ordering::Relaxed);
+        self.buttons_mask.store(0, Ordering::Relaxed);
         set_cursor_hidden(false);
         release_all_modifiers();
         if let Some((lx, ly)) = landing {
@@ -453,6 +454,7 @@ impl Coordinator {
                     }
                     RouteAction::Return { from, x, y } => {
                         self.swallow_local.store(false, Ordering::Relaxed);
+                        self.buttons_mask.store(0, Ordering::Relaxed);
                         set_cursor_hidden(false);
                         release_all_modifiers();
                         inject_mouse_move_abs(x, y);

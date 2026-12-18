@@ -137,6 +137,11 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
     if code >= 0 {
         let ms = &*(lparam as *const MSLLHOOKSTRUCT);
         if ms.dwExtraInfo == NOBORDER_EVENT_TAG {
+            if wparam as u32 == WM_MOUSEMOVE {
+                if let Some(state) = HOOK_STATE.get() {
+                    *state.last_pos.lock() = Some((ms.pt.x, ms.pt.y));
+                }
+            }
             return CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam);
         }
 
@@ -147,15 +152,19 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
             match msg {
                 WM_MOUSEMOVE => {
                     let mut last = state.last_pos.lock();
+                    let (dx, dy) = if let Some((lx, ly)) = *last {
+                        ((ms.pt.x - lx) as f32, (ms.pt.y - ly) as f32)
+                    } else {
+                        (0.0, 0.0)
+                    };
 
                     if swallow {
-                        let cx = GetSystemMetrics(SM_CXSCREEN) / 2;
-                        let cy = GetSystemMetrics(SM_CYSCREEN) / 2;
-                        let dx = (ms.pt.x - cx) as f32;
-                        let dy = (ms.pt.y - cy) as f32;
-                        *last = None;
-                        // Ignore stale edge events before park_cursor_center() takes effect
-                        if dx.abs() <= 250.0 && dy.abs() <= 250.0 && (dx != 0.0 || dy != 0.0) {
+                        // Because we return 1, the OS cursor stays at `last` (wherever it was
+                        // actually parked). Never drop moves based on a fixed center assumption.
+                        if last.is_none() {
+                            *last = Some((ms.pt.x, ms.pt.y));
+                        }
+                        if dx != 0.0 || dy != 0.0 {
                             let _ = state.tx.send(LocalInputEvent::MouseMove {
                                 x: ms.pt.x as f32,
                                 y: ms.pt.y as f32,
@@ -166,11 +175,6 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
                         return 1;
                     }
 
-                    let (dx, dy) = if let Some((lx, ly)) = *last {
-                        ((ms.pt.x - lx) as f32, (ms.pt.y - ly) as f32)
-                    } else {
-                        (0.0, 0.0)
-                    };
                     *last = Some((ms.pt.x, ms.pt.y));
 
                     let _ = state.tx.send(LocalInputEvent::MouseMove {
@@ -313,32 +317,9 @@ pub fn inject_mouse_move_delta(dx: f32, dy: f32) {
     }
 }
 
-pub fn set_cursor_hidden(hidden: bool) {
-    static IS_HIDDEN: AtomicBool = AtomicBool::new(false);
-    let was = IS_HIDDEN.swap(hidden, Ordering::SeqCst);
-    if was == hidden {
-        return;
-    }
-    unsafe {
-        if hidden {
-            let and_mask: [u8; 1] = [0xFF];
-            let xor_mask: [u8; 1] = [0x00];
-            let blank = CreateCursor(
-                std::ptr::null_mut(),
-                0,
-                0,
-                1,
-                1,
-                and_mask.as_ptr() as *const _,
-                xor_mask.as_ptr() as *const _,
-            );
-            if !blank.is_null() {
-                SetSystemCursor(blank, OCR_NORMAL);
-            }
-        } else {
-            SystemParametersInfoW(SPI_SETCURSORS, 0, std::ptr::null_mut(), 0);
-        }
-    }
+pub fn set_cursor_hidden(_hidden: bool) {
+    // Intentionally a no-op: SPI_SETCURSORS broadcasts WM_SETTINGCHANGE to all
+    // Windows top-level windows and can stall the input loop for 100ms+.
 }
 
 pub fn park_cursor_center() {
