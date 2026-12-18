@@ -142,27 +142,31 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
             match msg {
                 WM_MOUSEMOVE => {
                     let mut last = state.last_pos.lock();
+
+                    if swallow {
+                        let cx = GetSystemMetrics(SM_CXSCREEN) / 2;
+                        let cy = GetSystemMetrics(SM_CYSCREEN) / 2;
+                        let dx = (ms.pt.x - cx) as f32;
+                        let dy = (ms.pt.y - cy) as f32;
+                        *last = None;
+                        // Ignore stale edge events before park_cursor_center() takes effect
+                        if dx.abs() <= 250.0 && dy.abs() <= 250.0 && (dx != 0.0 || dy != 0.0) {
+                            let _ = state.tx.send(LocalInputEvent::MouseMove {
+                                x: ms.pt.x as f32,
+                                y: ms.pt.y as f32,
+                                dx,
+                                dy,
+                            });
+                        }
+                        return 1;
+                    }
+
                     let (dx, dy) = if let Some((lx, ly)) = *last {
                         ((ms.pt.x - lx) as f32, (ms.pt.y - ly) as f32)
                     } else {
                         (0.0, 0.0)
                     };
-
-                    if swallow {
-                        let sw = GetSystemMetrics(SM_CXSCREEN);
-                        let sh = GetSystemMetrics(SM_CYSCREEN);
-                        if ms.pt.x < 120 || ms.pt.x > sw - 120 || ms.pt.y < 120 || ms.pt.y > sh - 120 {
-                            let cx = sw / 2;
-                            let cy = sh / 2;
-                            // Use tagged SendInput so our own hook ignores the recenter event
-                            inject_mouse_move_abs(cx as f32, cy as f32);
-                            *last = Some((cx, cy));
-                        } else {
-                            *last = Some((ms.pt.x, ms.pt.y));
-                        }
-                    } else {
-                        *last = Some((ms.pt.x, ms.pt.y));
-                    }
+                    *last = Some((ms.pt.x, ms.pt.y));
 
                     let _ = state.tx.send(LocalInputEvent::MouseMove {
                         x: ms.pt.x as f32,
@@ -170,9 +174,6 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
                         dx,
                         dy,
                     });
-                    if swallow {
-                        return 1;
-                    }
                 }
                 WM_LBUTTONDOWN | WM_LBUTTONUP => {
                     let _ = state.tx.send(LocalInputEvent::MouseButton {
@@ -289,6 +290,14 @@ pub fn inject_mouse_move_delta(dx: f32, dy: f32) {
             },
         };
         SendInput(1, &input, size_of::<INPUT>() as i32);
+    }
+}
+
+pub fn park_cursor_center() {
+    unsafe {
+        let cx = GetSystemMetrics(SM_CXSCREEN) / 2;
+        let cy = GetSystemMetrics(SM_CYSCREEN) / 2;
+        inject_mouse_move_abs(cx as f32, cy as f32);
     }
 }
 

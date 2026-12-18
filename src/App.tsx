@@ -475,7 +475,7 @@ export default function App() {
         <div className="card">
           <div className="card-title">
             <span>Updates</span>
-            <span className="peer-sub">v0.1.3</span>
+            <span className="peer-sub">v0.1.4</span>
           </div>
           <button
             className="btn"

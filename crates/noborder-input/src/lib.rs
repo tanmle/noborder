@@ -90,6 +90,11 @@ pub fn inject_mouse_move_abs(x: f32, y: f32) {
     macos::inject_mouse_move_abs(x, y);
 }
 
+pub fn park_cursor_center() {
+    #[cfg(target_os = "windows")]
+    windows::park_cursor_center();
+}
+
 pub fn inject_mouse_button(button: MouseBtn, pressed: bool) {
     #[cfg(target_os = "windows")]
     windows::inject_mouse_button(button, pressed);

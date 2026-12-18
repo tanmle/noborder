@@ -205,39 +205,37 @@ impl NetNode {
             other => return Err(anyhow!("Expected Hello, got {:?}", other)),
         };
 
-        let is_trusted = self.inner.trusted_peers.read().contains(&peer_id);
-        if !is_trusted {
-            let hmac = match pin.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                Some(pin_code) => compute_pin_hmac(pin_code, self.inner.self_id, peer_id),
-                None => [0u8; 32], // 1-Click interactive approval request
-            };
-            let pair_req = ControlPacket::PairRequest {
-                peer_id: self.inner.self_id,
-                name: self.inner.self_name.read().clone(),
-                os: self.inner.self_os,
-                pin_hmac: hmac,
-            };
-            send_framed_packet(&conn, &pair_req).await?;
+        let hmac = match pin.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(pin_code) => compute_pin_hmac(pin_code, self.inner.self_id, peer_id),
+            None => [0u8; 32], // 1-Click interactive approval or already-trusted
+        };
+        let pair_req = ControlPacket::PairRequest {
+            peer_id: self.inner.self_id,
+            name: self.inner.self_name.read().clone(),
+            os: self.inner.self_os,
+            pin_hmac: hmac,
+        };
+        send_framed_packet(&conn, &pair_req).await?;
 
-            let mut resp_stream = conn.accept_uni().await?;
-            match read_framed_packet(&mut resp_stream).await? {
-                ControlPacket::PairResponse { accepted: true, .. } => {
-                    self.inner.trusted_peers.write().insert(peer_id);
+        let mut resp_stream = conn.accept_uni().await?;
+        match read_framed_packet(&mut resp_stream).await? {
+            ControlPacket::PairResponse { accepted: true, .. } => {
+                if self.inner.trusted_peers.write().insert(peer_id) {
                     let _ = self.inner.events_tx.send(NetEvent::PairSuccess { peer_id });
                 }
-                ControlPacket::PairResponse {
-                    accepted: false,
-                    reason,
-                } => {
-                    let msg = reason.unwrap_or_else(|| "Rejected or invalid PIN".into());
-                    let _ = self.inner.events_tx.send(NetEvent::PairRejected {
-                        peer_id,
-                        reason: msg.clone(),
-                    });
-                    return Err(anyhow!("Pairing rejected: {}", msg));
-                }
-                _ => return Err(anyhow!("Unexpected pairing response")),
             }
+            ControlPacket::PairResponse {
+                accepted: false,
+                reason,
+            } => {
+                let msg = reason.unwrap_or_else(|| "Rejected or invalid PIN".into());
+                let _ = self.inner.events_tx.send(NetEvent::PairRejected {
+                    peer_id,
+                    reason: msg.clone(),
+                });
+                return Err(anyhow!("Pairing rejected: {}", msg));
+            }
+            _ => return Err(anyhow!("Unexpected pairing response")),
         }
 
         self.register_connection(peer_id, peer_name, peer_os, peer_displays, conn);
@@ -313,59 +311,62 @@ impl NetNode {
                         return;
                     };
 
-                    // If not yet trusted, expect PairRequest
-                    if !inner_c.trusted_peers.read().contains(&peer_id) {
-                        let Ok(mut pair_stream) = conn.accept_uni().await else {
-                            return;
-                        };
-                        let Ok(ControlPacket::PairRequest { pin_hmac, .. }) =
-                            read_framed_packet(&mut pair_stream).await
-                        else {
-                            return;
-                        };
-                        let expected =
-                            compute_pin_hmac(&inner_c.local_pin.read(), inner_c.self_id, peer_id);
-                        let accepted = if pin_hmac == [0u8; 32] {
-                            let (tx, rx) = oneshot::channel();
-                            inner_c.pending_approvals.write().insert(peer_id, tx);
-                            let _ = inner_c.events_tx.send(NetEvent::IncomingPairRequest {
-                                peer_id,
-                                name: name.clone(),
-                                os,
-                                addr: conn.remote_address(),
-                            });
-                            tokio::time::timeout(std::time::Duration::from_secs(30), rx)
-                                .await
-                                .ok()
-                                .and_then(|r| r.ok())
-                                .unwrap_or(false)
-                        } else {
-                            pin_hmac == expected
-                        };
+                    // Read PairRequest and verify trust / PIN / approval
+                    let Ok(mut pair_stream) = conn.accept_uni().await else {
+                        return;
+                    };
+                    let Ok(ControlPacket::PairRequest { pin_hmac, .. }) =
+                        read_framed_packet(&mut pair_stream).await
+                    else {
+                        return;
+                    };
 
-                        if accepted {
-                            inner_c.trusted_peers.write().insert(peer_id);
-                            let _ = send_framed_packet(
-                                &conn,
-                                &ControlPacket::PairResponse {
-                                    accepted: true,
-                                    reason: None,
-                                },
-                            )
-                            .await;
+                    let already_trusted = inner_c.trusted_peers.read().contains(&peer_id);
+                    let expected =
+                        compute_pin_hmac(&inner_c.local_pin.read(), inner_c.self_id, peer_id);
+                    let accepted = if already_trusted {
+                        true
+                    } else if pin_hmac == [0u8; 32] {
+                        let (tx, rx) = oneshot::channel();
+                        inner_c.pending_approvals.write().insert(peer_id, tx);
+                        let _ = inner_c.events_tx.send(NetEvent::IncomingPairRequest {
+                            peer_id,
+                            name: name.clone(),
+                            os,
+                            addr: conn.remote_address(),
+                        });
+                        tokio::time::timeout(std::time::Duration::from_secs(30), rx)
+                            .await
+                            .ok()
+                            .and_then(|r| r.ok())
+                            .unwrap_or(false)
+                    } else {
+                        pin_hmac == expected
+                    };
+
+                    if accepted {
+                        if inner_c.trusted_peers.write().insert(peer_id) {
                             let _ = inner_c.events_tx.send(NetEvent::PairSuccess { peer_id });
-                        } else {
-                            inner_c.pending_approvals.write().remove(&peer_id);
-                            let _ = send_framed_packet(
-                                &conn,
-                                &ControlPacket::PairResponse {
-                                    accepted: false,
-                                    reason: Some("Denied or incorrect PIN".into()),
-                                },
-                            )
-                            .await;
-                            return;
                         }
+                        let _ = send_framed_packet(
+                            &conn,
+                            &ControlPacket::PairResponse {
+                                accepted: true,
+                                reason: None,
+                            },
+                        )
+                        .await;
+                    } else {
+                        inner_c.pending_approvals.write().remove(&peer_id);
+                        let _ = send_framed_packet(
+                            &conn,
+                            &ControlPacket::PairResponse {
+                                accepted: false,
+                                reason: Some("Denied or incorrect PIN".into()),
+                            },
+                        )
+                        .await;
+                        return;
                     }
 
                     node_c.register_connection(peer_id, name, os, displays, conn);
@@ -438,10 +439,21 @@ impl NetNode {
                 }
             }
 
-            inner_ctrl.connections.write().remove(&peer_id);
-            let _ = inner_ctrl
-                .events_tx
-                .send(NetEvent::PeerDisconnected { peer_id });
+            let conn_id = conn.stable_id();
+            let should_emit = {
+                let mut conns = inner_ctrl.connections.write();
+                if conns.get(&peer_id).map(|c| c.stable_id()) == Some(conn_id) {
+                    conns.remove(&peer_id);
+                    true
+                } else {
+                    false
+                }
+            };
+            if should_emit {
+                let _ = inner_ctrl
+                    .events_tx
+                    .send(NetEvent::PeerDisconnected { peer_id });
+            }
         });
     }
 

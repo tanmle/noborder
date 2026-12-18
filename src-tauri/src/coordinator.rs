@@ -12,8 +12,8 @@ use noborder_core::{
 };
 use noborder_input::{
     get_displays, has_input_permissions, inject_key, inject_mouse_button, inject_mouse_move_abs,
-    inject_mouse_move_delta, inject_mouse_scroll, release_all_modifiers, start_capture,
-    LocalInputEvent,
+    inject_mouse_move_delta, inject_mouse_scroll, park_cursor_center, release_all_modifiers,
+    start_capture, LocalInputEvent,
 };
 use noborder_net::{
     get_primary_lan_ip, DiscoveredPeer, MdnsDiscovery, NetEvent, NetNode, DEFAULT_PORT,
@@ -398,6 +398,7 @@ impl Coordinator {
                     *self.last_switch.write() = std::time::Instant::now();
                     *self.active_peer.write() = t.target_peer;
                     self.swallow_local.store(true, Ordering::Relaxed);
+                    park_cursor_center();
                     let net = self.net.clone();
                     let self_id = self.self_id;
                     tokio::spawn(async move {
