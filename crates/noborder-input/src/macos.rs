@@ -2,10 +2,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::{anyhow, Result};
-use core_foundation::runloop::{kCFRunLoopCommonModes, CFRunLoop};
+use core_foundation::runloop::CFRunLoop;
 use core_graphics::display::{CGDisplay, CGPoint};
 use core_graphics::event::{
-    CGEvent, CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions,
+    CallbackResult, CGEvent, CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions,
     CGEventTapPlacement, CGEventType, EventField, ScrollEventUnit,
 };
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
@@ -59,7 +59,6 @@ pub fn start_capture(
     std::thread::Builder::new()
         .name("noborder-mac-tap".into())
         .spawn(move || {
-            let current = CFRunLoop::get_current();
             let events_of_interest = vec![
                 CGEventType::MouseMoved,
                 CGEventType::LeftMouseDown,
@@ -76,7 +75,7 @@ pub fn start_capture(
                 CGEventType::FlagsChanged,
             ];
 
-            let tap = CGEventTap::new(
+            let res = CGEventTap::with_enabled(
                 CGEventTapLocation::HID,
                 CGEventTapPlacement::HeadInsertEventTap,
                 CGEventTapOptions::Default,
@@ -84,7 +83,7 @@ pub fn start_capture(
                 move |_proxy, etype, event| {
                     let user_data = event.get_integer_value_field(EventField::EVENT_SOURCE_USER_DATA);
                     if user_data == NOBORDER_EVENT_TAG as i64 {
-                        return None;
+                        return CallbackResult::Keep;
                     }
 
                     let swallow = swallow_events.load(Ordering::Relaxed);
@@ -142,23 +141,19 @@ pub fn start_capture(
                     }
 
                     if swallow {
-                        event.set_type(CGEventType::Null);
+                        CallbackResult::Drop
+                    } else {
+                        CallbackResult::Keep
                     }
-                    None
                 },
-            );
-
-            match tap {
-                Ok(tap) => unsafe {
-                    let loop_source = tap.mach_port.create_runloop_source(0).unwrap();
-                    current.add_source(&loop_source, kCFRunLoopCommonModes);
-                    tap.enable();
+                || {
                     info!("macOS CGEventTap active");
                     CFRunLoop::run_current();
                 },
-                Err(_) => {
-                    error!("Failed to create macOS CGEventTap — grant Accessibility & Input Monitoring permissions");
-                }
+            );
+
+            if res.is_err() {
+                error!("Failed to create macOS CGEventTap — grant Accessibility & Input Monitoring permissions");
             }
         })
         .map_err(|e| anyhow!("Failed to spawn macOS tap thread: {}", e))?;
