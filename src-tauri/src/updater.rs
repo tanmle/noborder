@@ -172,14 +172,16 @@ fn spawn_installer_and_relaunch(installer_path: &std::path::Path) -> Result<(), 
             format!(
                 "Wait-Process -Id {} -ErrorAction SilentlyContinue; \
                  Start-Process msiexec.exe -ArgumentList '/i', '\"{}\"', '/passive', '/norestart' -Wait; \
+                 Start-Process ie4uinit.exe -ArgumentList '-show' -ErrorAction SilentlyContinue; \
                  Start-Process '{}'",
                 pid, path_str, current_exe
             )
         } else {
-            // NSIS setup.exe silent install
+            // NSIS setup.exe silent install + refresh Windows icon cache
             format!(
                 "Wait-Process -Id {} -ErrorAction SilentlyContinue; \
                  Start-Process '{}' -ArgumentList '/S' -Wait; \
+                 Start-Process ie4uinit.exe -ArgumentList '-show' -ErrorAction SilentlyContinue; \
                  Start-Process '{}'",
                 pid, path_str, current_exe
             )
@@ -193,17 +195,29 @@ fn spawn_installer_and_relaunch(installer_path: &std::path::Path) -> Result<(), 
 
     #[cfg(target_os = "macos")]
     {
-        let script = format!(
-            "sleep 1; \
-             MNT=$(hdiutil attach -nobrowse -readonly \"{}\" | grep '/Volumes/' | awk '{{print substr($0, index($0, $3))}}'); \
-             if [ -n \"$MNT\" ]; then \
-               rm -rf /Applications/NoBorder.app; \
-               cp -R \"$MNT/NoBorder.app\" /Applications/; \
-               hdiutil detach \"$MNT\" -quiet; \
-               open -a NoBorder; \
-             fi",
-            path_str
-        );
+        let script = if path_str.ends_with(".tar.gz") {
+            format!(
+                "sleep 1; \
+                 rm -rf /Applications/NoBorder.app; \
+                 tar -xzf \"{}\" -C /Applications/; \
+                 touch /Applications/NoBorder.app; \
+                 open -a NoBorder",
+                path_str
+            )
+        } else {
+            format!(
+                "sleep 1; \
+                 MNT=$(hdiutil attach -nobrowse -readonly \"{}\" | grep '/Volumes/' | awk '{{print substr($0, index($0, $3))}}'); \
+                 if [ -n \"$MNT\" ]; then \
+                   rm -rf /Applications/NoBorder.app; \
+                   cp -R \"$MNT/NoBorder.app\" /Applications/; \
+                   hdiutil detach \"$MNT\" -quiet; \
+                   touch /Applications/NoBorder.app; \
+                   open -a NoBorder; \
+                 fi",
+                path_str
+            )
+        };
         std::process::Command::new("sh")
             .args(["-c", &script])
             .spawn()

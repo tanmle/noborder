@@ -508,7 +508,7 @@ export default function App() {
         <div className="card">
           <div className="card-title">
             <span>Updates</span>
-            <span className="peer-sub">v0.2.9</span>
+            <span className="peer-sub">v0.2.10</span>
           </div>
           <button
             className="btn"
@@ -522,20 +522,33 @@ export default function App() {
           {updateInfo && (
             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
               <div className="peer-sub">{updateInfo.message}</div>
-              {updateInfo.has_update && updateInfo.asset_url && (
-                <button
-                  className="btn btn-primary"
-                  onClick={handleInstallUpdate}
-                  disabled={installingUpdate}
-                  style={{ justifyContent: "center" }}
-                >
-                  <Download size={13} />
-                  <span>
-                    {installingUpdate
-                      ? updateProgress?.stage ?? "Updating..."
-                      : `Update & Relaunch v${updateInfo.latest_version}`}
-                  </span>
-                </button>
+              {updateInfo.has_update && (
+                updateInfo.asset_url ? (
+                  <button
+                    className="btn btn-primary"
+                    onClick={handleInstallUpdate}
+                    disabled={installingUpdate}
+                    style={{ justifyContent: "center" }}
+                  >
+                    <Download size={13} />
+                    <span>
+                      {installingUpdate
+                        ? updateProgress?.stage ?? "Updating..."
+                        : `Update & Relaunch v${updateInfo.latest_version}`}
+                    </span>
+                  </button>
+                ) : (
+                  <a
+                    className="btn btn-primary"
+                    href={updateInfo.release_url}
+                    target="_blank"
+                    rel="noreferrer"
+                    style={{ justifyContent: "center", textDecoration: "none" }}
+                  >
+                    <Download size={13} />
+                    <span>Open v{updateInfo.latest_version} Release</span>
+                  </a>
+                )
               )}
               {updateProgress && (
                 <div
