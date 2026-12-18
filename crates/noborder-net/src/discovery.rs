@@ -33,7 +33,43 @@ struct LanBeacon {
     port: u16,
 }
 
+fn is_virtual_or_vpn_iface(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("utun")
+        || lower.starts_with("tun")
+        || lower.starts_with("tap")
+        || lower.starts_with("ppp")
+        || lower.starts_with("wg")
+        || lower.contains("tailscale")
+        || lower.contains("wireguard")
+        || lower.contains("vethernet")
+        || lower.contains("docker")
+        || lower.contains("vmware")
+        || lower.contains("virtualbox")
+}
+
 pub fn get_primary_lan_ip() -> Option<String> {
+    if let Ok(ifaces) = if_addrs::get_if_addrs() {
+        // Prefer 192.168.x.x or 172.16-31.x.x on physical interfaces (avoid VPN utun/wg tunnels)
+        let mut fallback = None;
+        for iface in ifaces {
+            if iface.is_loopback() || is_virtual_or_vpn_iface(&iface.name) {
+                continue;
+            }
+            if let if_addrs::IfAddr::V4(v4) = iface.addr {
+                let octets = v4.ip.octets();
+                if octets[0] == 192 && octets[1] == 168 {
+                    return Some(v4.ip.to_string());
+                }
+                if octets[0] == 10 || (octets[0] == 172 && (16..=31).contains(&octets[1])) {
+                    fallback.get_or_insert_with(|| v4.ip.to_string());
+                }
+            }
+        }
+        if fallback.is_some() {
+            return fallback;
+        }
+    }
     let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
     sock.connect("8.8.8.8:80").ok()?;
     let addr = sock.local_addr().ok()?;
@@ -125,11 +161,16 @@ impl MdnsDiscovery {
                     let _ = sock.send_to(&payload, bcast);
                     if let Ok(ifaces) = if_addrs::get_if_addrs() {
                         for iface in ifaces {
+                            if iface.is_loopback() || is_virtual_or_vpn_iface(&iface.name) {
+                                continue;
+                            }
                             if let if_addrs::IfAddr::V4(v4) = iface.addr {
-                                if !v4.ip.is_loopback() {
-                                    if let Some(sub_bcast) = v4.broadcast {
+                                if let Some(sub_bcast) = v4.broadcast {
+                                    // Bind to the physical interface's IP so VPN default routes don't swallow LAN broadcasts
+                                    if let Ok(iface_sock) = UdpSocket::bind(SocketAddr::new(IpAddr::V4(v4.ip), 0)) {
+                                        let _ = iface_sock.set_broadcast(true);
                                         let target = SocketAddr::new(IpAddr::V4(sub_bcast), BEACON_PORT);
-                                        let _ = sock.send_to(&payload, target);
+                                        let _ = iface_sock.send_to(&payload, target);
                                     }
                                 }
                             }
