@@ -28,24 +28,26 @@ extern "C" {
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
-    fn CGPreflightListenEventAccess() -> bool;
     fn CGRequestListenEventAccess() -> bool;
 }
 
 pub fn has_input_permissions() -> bool {
-    unsafe { AXIsProcessTrusted() && CGPreflightListenEventAccess() }
+    unsafe { AXIsProcessTrusted() }
 }
 
 /// Triggers the native macOS Accessibility & Input Monitoring permission prompts
 /// so NoBorder appears in System Settings → Privacy & Security.
 pub fn request_input_permissions() -> bool {
     unsafe {
+        if AXIsProcessTrusted() {
+            return true;
+        }
         let key = CFString::new("AXTrustedCheckOptionPrompt");
         let val = CFBoolean::true_value();
         let opts = CFDictionary::from_CFType_pairs(&[(key.as_CFType(), val.as_CFType())]);
         let ax = AXIsProcessTrustedWithOptions(opts.as_concrete_TypeRef());
-        let listen = CGRequestListenEventAccess();
-        ax && listen
+        let _ = CGRequestListenEventAccess();
+        ax
     }
 }
 
@@ -81,8 +83,10 @@ pub fn start_capture(
     swallow_events: Arc<AtomicBool>,
     tx: mpsc::UnboundedSender<LocalInputEvent>,
 ) -> Result<()> {
-    // Prompt macOS on first launch so NoBorder registers in Privacy & Security lists
-    let _ = request_input_permissions();
+    // Only prompt once at launch if Accessibility isn't granted yet
+    if !has_input_permissions() {
+        let _ = request_input_permissions();
+    }
 
     std::thread::Builder::new()
         .name("noborder-mac-tap".into())
