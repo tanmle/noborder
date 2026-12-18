@@ -60,6 +60,7 @@ interface AppSettings {
   corner_deadzone_px: number;
   lock_to_current_screen: boolean;
   receive_only: boolean;
+  auto_connect: boolean;
 }
 
 interface UpdateInfo {
@@ -574,6 +575,14 @@ export default function App() {
             <span className="peer-sub">Ctrl+Alt+Esc to return</span>
           </div>
           <label className="toggle-row">
+            <span>Auto-Connect Trusted Peers</span>
+            <input
+              type="checkbox"
+              checked={state.settings.auto_connect}
+              onChange={(e) => handleToggleSetting("auto_connect", e.target.checked)}
+            />
+          </label>
+          <label className="toggle-row">
             <span>Safe Mode (Receive Only)</span>
             <input
               type="checkbox"
@@ -637,7 +646,7 @@ export default function App() {
 
       {/* Compact Footer */}
       <footer className="compact-footer">
-        <span>v0.3.0 · Tray-first</span>
+        <span>v0.3.1 · Tray-first</span>
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
           {updateInfo && !updateInfo.has_update && (
             <span style={{ color: "var(--ok)" }}>Up to date</span>

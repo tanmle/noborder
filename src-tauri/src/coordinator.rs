@@ -35,6 +35,8 @@ pub struct AppSettings {
     pub lock_to_current_screen: bool,
     #[serde(default)]
     pub receive_only: bool,
+    #[serde(default)]
+    pub auto_connect: bool,
 }
 
 impl Default for AppSettings {
@@ -49,6 +51,7 @@ impl Default for AppSettings {
             corner_deadzone_px: 24.0,
             lock_to_current_screen: false,
             receive_only: cfg!(target_os = "macos"),
+            auto_connect: false,
         }
     }
 }
@@ -57,6 +60,8 @@ impl Default for AppSettings {
 struct PersistedState {
     self_id: Uuid,
     trusted_peers: Vec<Uuid>,
+    #[serde(default)]
+    auto_connect: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -126,8 +131,9 @@ impl Coordinator {
         let _ = std::fs::create_dir_all(&state_dir);
         let state_path = state_dir.join("state.json");
 
-        let (self_id, trusted_set) = load_persisted_state(&state_path);
-        let settings = AppSettings::default();
+        let (self_id, trusted_set, auto_connect) = load_persisted_state(&state_path);
+        let mut settings = AppSettings::default();
+        settings.auto_connect = auto_connect;
         let displays = get_displays();
         let self_os = OsKind::current();
 
@@ -232,17 +238,19 @@ impl Coordinator {
             tokio::spawn(async move {
                 while let Some(list) = mdns_rx.recv().await {
                     *c.discovered.write() = list.clone();
-                    let trusted = c.net.trusted_peers();
-                    for d in &list {
-                        if trusted.contains(&d.peer_id)
-                            && !c.net.is_connected(d.peer_id)
-                            && !c.manually_disconnected.read().contains(&d.peer_id)
-                        {
-                            let net_c = c.net.clone();
-                            let addr = SocketAddr::new(d.addr, d.port);
-                            tokio::spawn(async move {
-                                let _ = net_c.connect_and_pair(addr, None).await;
-                            });
+                    if c.settings.read().auto_connect {
+                        let trusted = c.net.trusted_peers();
+                        for d in &list {
+                            if trusted.contains(&d.peer_id)
+                                && !c.net.is_connected(d.peer_id)
+                                && !c.manually_disconnected.read().contains(&d.peer_id)
+                            {
+                                let net_c = c.net.clone();
+                                let addr = SocketAddr::new(d.addr, d.port);
+                                tokio::spawn(async move {
+                                    let _ = net_c.connect_and_pair(addr, None).await;
+                                });
+                            }
                         }
                     }
                     let _ = app_c.emit("noborder://state", c.snapshot());
@@ -380,6 +388,7 @@ impl Coordinator {
         self.layout.write().corner_deadzone_px = new_settings.corner_deadzone_px;
         let receive_only = new_settings.receive_only;
         *self.settings.write() = new_settings;
+        self.save_trusted();
 
         if receive_only {
             if self.capture_running.swap(false, Ordering::SeqCst) {
@@ -412,6 +421,7 @@ impl Coordinator {
         let state = PersistedState {
             self_id: self.self_id.0,
             trusted_peers: self.net.trusted_peers().into_iter().map(|p| p.0).collect(),
+            auto_connect: self.settings.read().auto_connect,
         };
         if let Ok(json) = serde_json::to_string_pretty(&state) {
             let _ = std::fs::write(&self.state_path, json);
@@ -721,14 +731,15 @@ impl Coordinator {
     }
 }
 
-fn load_persisted_state(path: &PathBuf) -> (PeerId, HashSet<PeerId>) {
+fn load_persisted_state(path: &PathBuf) -> (PeerId, HashSet<PeerId>, bool) {
     if let Ok(raw) = std::fs::read_to_string(path) {
         if let Ok(st) = serde_json::from_str::<PersistedState>(&raw) {
             return (
                 PeerId(st.self_id),
                 st.trusted_peers.into_iter().map(PeerId).collect(),
+                st.auto_connect,
             );
         }
     }
-    (PeerId::new(), HashSet::new())
+    (PeerId::new(), HashSet::new(), false)
 }

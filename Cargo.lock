@@ -2078,7 +2078,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "noborder"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "dirs 5.0.1",
@@ -2100,7 +2100,7 @@ dependencies = [
 
 [[package]]
 name = "noborder-clipboard"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2118,7 +2118,7 @@ dependencies = [
 
 [[package]]
 name = "noborder-core"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "bincode",
  "bytes",
@@ -2129,7 +2129,7 @@ dependencies = [
 
 [[package]]
 name = "noborder-input"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "core-foundation",
@@ -2145,7 +2145,7 @@ dependencies = [
 
 [[package]]
 name = "noborder-net"
-version = "0.3.0"
+version = "0.3.1"
 dependencies = [
  "anyhow",
  "bincode",
