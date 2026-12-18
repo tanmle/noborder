@@ -28,7 +28,7 @@ body {
 .compact-shell {
   display: flex;
   flex-direction: column;
-  min-height: 100vh;
+  height: 100vh;
 }
 
 .compact-header {
@@ -76,11 +76,17 @@ body {
 
 .compact-body {
   flex: 1;
+  min-height: 0;
   padding: 12px 14px;
   display: flex;
   flex-direction: column;
   gap: 10px;
   overflow-y: auto;
+}
+
+.card-arrangement {
+  flex: 1;
+  min-height: 168px;
 }
 
 .card {
@@ -149,7 +155,8 @@ body {
 
 .canvas-mini {
   position: relative;
-  height: 122px;
+  flex: 1;
+  min-height: 120px;
   width: 100%;
   overflow: hidden;
   border-radius: 8px;

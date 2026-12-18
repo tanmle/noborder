@@ -62,6 +62,8 @@ struct PersistedState {
     trusted_peers: Vec<Uuid>,
     #[serde(default)]
     auto_connect: bool,
+    #[serde(default)]
+    aliases: HashMap<Uuid, String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -111,6 +113,7 @@ pub struct Coordinator {
     discovered: Arc<RwLock<Vec<DiscoveredPeer>>>,
     peer_statuses: Arc<RwLock<HashMap<PeerId, PeerStatusDto>>>,
     pending_pairs: Arc<RwLock<Vec<PendingPairDto>>>,
+    aliases: Arc<RwLock<HashMap<Uuid, String>>>,
     manually_disconnected: Arc<RwLock<HashSet<PeerId>>>,
     swallow_local: Arc<AtomicBool>,
     remote_controlled: Arc<AtomicBool>,
@@ -131,9 +134,12 @@ impl Coordinator {
         let _ = std::fs::create_dir_all(&state_dir);
         let state_path = state_dir.join("state.json");
 
-        let (self_id, trusted_set, auto_connect) = load_persisted_state(&state_path);
+        let (self_id, trusted_set, auto_connect, aliases) = load_persisted_state(&state_path);
         let mut settings = AppSettings::default();
         settings.auto_connect = auto_connect;
+        if let Some(alias) = aliases.get(&self_id.0) {
+            settings.device_name = alias.clone();
+        }
         let displays = get_displays();
         let self_os = OsKind::current();
 
@@ -219,6 +225,7 @@ impl Coordinator {
             discovered: Arc::new(RwLock::new(Vec::new())),
             peer_statuses: Arc::new(RwLock::new(HashMap::new())),
             pending_pairs: Arc::new(RwLock::new(Vec::new())),
+            aliases: Arc::new(RwLock::new(aliases)),
             manually_disconnected: Arc::new(RwLock::new(HashSet::new())),
             swallow_local,
             remote_controlled: Arc::new(AtomicBool::new(false)),
@@ -313,21 +320,70 @@ impl Coordinator {
 
     pub fn snapshot(&self) -> DashboardStateDto {
         let settings = self.settings.read().clone();
+        let aliases = self.aliases.read();
+        let discovered = self
+            .discovered
+            .read()
+            .iter()
+            .cloned()
+            .map(|mut d| {
+                if let Some(a) = aliases.get(&d.peer_id.0) {
+                    d.name = a.clone();
+                }
+                d
+            })
+            .collect();
+        let peers = self
+            .peer_statuses
+            .read()
+            .values()
+            .cloned()
+            .map(|mut p| {
+                if let Ok(u) = Uuid::parse_str(&p.peer_id) {
+                    if let Some(a) = aliases.get(&u) {
+                        p.name = a.clone();
+                    }
+                }
+                p
+            })
+            .collect();
+        let mut layout = self.layout.read().clone();
+        for node in &mut layout.nodes {
+            if let Some(a) = aliases.get(&node.peer_id.0) {
+                node.name = a.clone();
+            }
+        }
         DashboardStateDto {
             self_id: self.self_id.0.to_string(),
-            self_name: settings.device_name.clone(),
+            self_name: aliases
+                .get(&self.self_id.0)
+                .cloned()
+                .unwrap_or_else(|| settings.device_name.clone()),
             self_os: OsKind::current(),
             local_ip: get_primary_lan_ip(),
             pin: self.net.pin(),
             port: self.port,
             has_permissions: has_input_permissions(),
             active_peer_id: self.router.read().active().0.to_string(),
-            layout: self.layout.read().clone(),
-            discovered: self.discovered.read().clone(),
-            peers: self.peer_statuses.read().values().cloned().collect(),
+            layout,
+            discovered,
+            peers,
             pending_pairs: self.pending_pairs.read().clone(),
             settings,
         }
+    }
+
+    pub fn set_device_alias(&self, peer_id: PeerId, alias: String) {
+        let trimmed = alias.trim().to_string();
+        if trimmed.is_empty() {
+            self.aliases.write().remove(&peer_id.0);
+        } else {
+            self.aliases.write().insert(peer_id.0, trimmed.clone());
+            if peer_id == self.self_id {
+                self.settings.write().device_name = trimmed.clone();
+            }
+        }
+        self.save_trusted();
     }
 
     pub async fn pair_with_peer(&self, addr: SocketAddr, pin: Option<String>) -> Result<String> {
@@ -422,6 +478,7 @@ impl Coordinator {
             self_id: self.self_id.0,
             trusted_peers: self.net.trusted_peers().into_iter().map(|p| p.0).collect(),
             auto_connect: self.settings.read().auto_connect,
+            aliases: self.aliases.read().clone(),
         };
         if let Ok(json) = serde_json::to_string_pretty(&state) {
             let _ = std::fs::write(&self.state_path, json);
@@ -731,15 +788,16 @@ impl Coordinator {
     }
 }
 
-fn load_persisted_state(path: &PathBuf) -> (PeerId, HashSet<PeerId>, bool) {
+fn load_persisted_state(path: &PathBuf) -> (PeerId, HashSet<PeerId>, bool, HashMap<Uuid, String>) {
     if let Ok(raw) = std::fs::read_to_string(path) {
         if let Ok(st) = serde_json::from_str::<PersistedState>(&raw) {
             return (
                 PeerId(st.self_id),
                 st.trusted_peers.into_iter().map(PeerId).collect(),
                 st.auto_connect,
+                st.aliases,
             );
         }
     }
-    (PeerId::new(), HashSet::new(), false)
+    (PeerId::new(), HashSet::new(), false, HashMap::new())
 }

@@ -3,8 +3,10 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import {
   AlertTriangle,
+  Check,
   Download,
   Monitor,
+  Pencil,
   Plus,
   RefreshCw,
 } from "lucide-react";
@@ -111,6 +113,8 @@ export default function App() {
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
+  const [editingPeerId, setEditingPeerId] = useState<string | null>(null);
+  const [aliasDraft, setAliasDraft] = useState("");
   const [dragging, setDragging] = useState<{
     peerId: string;
     startX: number;
@@ -213,6 +217,15 @@ export default function App() {
   async function handleArrange() {
     const updated = await invoke<DashboardState>("arrange_layout");
     setState(updated);
+  }
+
+  async function handleSaveAlias(peerId: string) {
+    const updated = await invoke<DashboardState>("set_device_alias", {
+      peerId,
+      alias: aliasDraft,
+    });
+    setState(updated);
+    setEditingPeerId(null);
   }
 
   async function handleToggleSetting(key: keyof AppSettings, value: boolean) {
@@ -344,7 +357,38 @@ export default function App() {
       <header className="compact-header">
         <div className="brand-title">
           <Monitor size={16} color="#38bdf8" />
-          <span>NoBorder</span>
+          {editingPeerId === state.self_id ? (
+            <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+              <input
+                className="input-inline"
+                style={{ width: 110, padding: "2px 6px", fontSize: 12 }}
+                value={aliasDraft}
+                autoFocus
+                onChange={(e) => setAliasDraft(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") handleSaveAlias(state.self_id);
+                  if (e.key === "Escape") setEditingPeerId(null);
+                }}
+              />
+              <button className="btn-icon" onClick={() => handleSaveAlias(state.self_id)}>
+                <Check size={13} color="#34d399" />
+              </button>
+            </div>
+          ) : (
+            <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+              <span>{state.self_name}</span>
+              <button
+                className="btn-icon"
+                title="Rename this device"
+                onClick={() => {
+                  setEditingPeerId(state.self_id);
+                  setAliasDraft(state.self_name);
+                }}
+              >
+                <Pencil size={11} />
+              </button>
+            </div>
+          )}
           <span className="badge">{state.self_os}</span>
         </div>
         <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
@@ -373,8 +417,8 @@ export default function App() {
       )}
 
       <div className="compact-body">
-        {/* Compact Display Arrangement */}
-        <div className="card">
+        {/* Compact Display Arrangement (expands when window is maximized) */}
+        <div className="card card-arrangement">
           <div className="card-title">
             <span>Display Arrangement</span>
             <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
@@ -404,7 +448,7 @@ export default function App() {
               const spanW = Math.max(1, maxRawX - minRawX);
               const spanH = Math.max(1, maxRawY - minRawY);
               const scale = Math.min(
-                CANVAS_SCALE,
+                0.22,
                 (canvasSize.width - 20) / spanW,
                 (canvasSize.height - 16) / spanH
               );
@@ -538,8 +582,39 @@ export default function App() {
                   key={d.peer_id}
                   className={`peer-row ${d.connected ? "connected" : ""}`}
                 >
-                  <div className="peer-meta">
-                    <span className="peer-name">{d.name}</span>
+                  <div className="peer-meta" style={{ flex: 1, marginRight: 8 }}>
+                    {editingPeerId === d.peer_id ? (
+                      <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+                        <input
+                          className="input-inline"
+                          style={{ padding: "2px 6px", fontSize: 12 }}
+                          value={aliasDraft}
+                          autoFocus
+                          onChange={(e) => setAliasDraft(e.target.value)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Enter") handleSaveAlias(d.peer_id);
+                            if (e.key === "Escape") setEditingPeerId(null);
+                          }}
+                        />
+                        <button className="btn-icon" onClick={() => handleSaveAlias(d.peer_id)}>
+                          <Check size={13} color="#34d399" />
+                        </button>
+                      </div>
+                    ) : (
+                      <div style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                        <span className="peer-name">{d.name}</span>
+                        <button
+                          className="btn-icon"
+                          title="Rename device"
+                          onClick={() => {
+                            setEditingPeerId(d.peer_id);
+                            setAliasDraft(d.name);
+                          }}
+                        >
+                          <Pencil size={11} />
+                        </button>
+                      </div>
+                    )}
                     <span className="peer-sub">
                       {d.os}
                       {d.connected
@@ -654,7 +729,7 @@ export default function App() {
 
       {/* Compact Footer */}
       <footer className="compact-footer">
-        <span>v0.3.2 · Tray-first</span>
+        <span>v0.3.3 · Tray-first</span>
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
           {updateInfo && !updateInfo.has_update && (
             <span style={{ color: "var(--ok)" }}>Up to date</span>

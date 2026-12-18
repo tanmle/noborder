@@ -93,6 +93,17 @@ fn arrange_layout(state: State<'_, AppState>) -> DashboardStateDto {
 }
 
 #[tauri::command]
+fn set_device_alias(
+    state: State<'_, AppState>,
+    peer_id: String,
+    alias: String,
+) -> Result<DashboardStateDto, String> {
+    let uuid = Uuid::parse_str(&peer_id).map_err(|e| e.to_string())?;
+    state.coord.set_device_alias(PeerId(uuid), alias);
+    Ok(state.coord.snapshot())
+}
+
+#[tauri::command]
 fn update_settings(
     state: State<'_, AppState>,
     settings: AppSettings,
@@ -177,6 +188,7 @@ pub fn run() {
             respond_to_pair,
             move_layout_node,
             arrange_layout,
+            set_device_alias,
             update_settings,
             regenerate_pin,
             send_file_to_peer,
