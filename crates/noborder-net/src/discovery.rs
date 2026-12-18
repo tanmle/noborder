@@ -276,9 +276,12 @@ impl MdnsDiscovery {
                             };
                             debug!("mDNS resolved peer: {:?}", entry);
                             let mut map = peers.write();
-                            map.insert(peer_id, (entry, Instant::now()));
-                            let list: Vec<_> = map.values().map(|(p, _)| p.clone()).collect();
-                            let _ = on_update.send(list);
+                            // Do not overwrite an active UDP-beacon entry (which carries the real LAN IPv4).
+                            if !map.contains_key(&peer_id) {
+                                map.insert(peer_id, (entry, Instant::now()));
+                                let list: Vec<_> = map.values().map(|(p, _)| p.clone()).collect();
+                                let _ = on_update.send(list);
+                            }
                         }
                     }
                 }

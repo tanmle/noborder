@@ -19,6 +19,20 @@ struct AppState {
 }
 
 #[tauri::command]
+fn request_permissions(state: State<'_, AppState>) -> DashboardStateDto {
+    let granted = noborder_input::request_input_permissions();
+    #[cfg(target_os = "macos")]
+    if !granted {
+        let _ = std::process::Command::new("open")
+            .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+            .spawn();
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = granted;
+    state.coord.snapshot()
+}
+
+#[tauri::command]
 fn get_dashboard_state(state: State<'_, AppState>) -> DashboardStateDto {
     state.coord.snapshot()
 }
@@ -157,6 +171,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_dashboard_state,
+            request_permissions,
             pair_peer,
             disconnect_peer,
             respond_to_pair,

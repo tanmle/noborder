@@ -61,6 +61,13 @@ pub fn has_input_permissions() -> bool {
     return true;
 }
 
+pub fn request_input_permissions() -> bool {
+    #[cfg(target_os = "macos")]
+    return macos::request_input_permissions();
+    #[cfg(not(target_os = "macos"))]
+    return true;
+}
+
 pub fn start_capture(
     swallow_events: Arc<AtomicBool>,
     tx: mpsc::UnboundedSender<LocalInputEvent>,

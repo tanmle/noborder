@@ -1,8 +1,13 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{anyhow, Result};
+use core_foundation::base::TCFType;
+use core_foundation::boolean::CFBoolean;
+use core_foundation::dictionary::CFDictionary;
 use core_foundation::runloop::CFRunLoop;
+use core_foundation::string::CFString;
 use core_graphics::display::{CGDisplay, CGPoint};
 use core_graphics::event::{
     CallbackResult, CGEvent, CGEventFlags, CGEventTap, CGEventTapLocation, CGEventTapOptions,
@@ -18,10 +23,30 @@ use crate::{LocalInputEvent, NOBORDER_EVENT_TAG};
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
     fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: core_foundation::dictionary::CFDictionaryRef) -> bool;
+}
+
+#[link(name = "CoreGraphics", kind = "framework")]
+extern "C" {
+    fn CGPreflightListenEventAccess() -> bool;
+    fn CGRequestListenEventAccess() -> bool;
 }
 
 pub fn has_input_permissions() -> bool {
-    unsafe { AXIsProcessTrusted() }
+    unsafe { AXIsProcessTrusted() && CGPreflightListenEventAccess() }
+}
+
+/// Triggers the native macOS Accessibility & Input Monitoring permission prompts
+/// so NoBorder appears in System Settings → Privacy & Security.
+pub fn request_input_permissions() -> bool {
+    unsafe {
+        let key = CFString::new("AXTrustedCheckOptionPrompt");
+        let val = CFBoolean::true_value();
+        let opts = CFDictionary::from_CFType_pairs(&[(key.as_CFType(), val.as_CFType())]);
+        let ax = AXIsProcessTrustedWithOptions(opts.as_concrete_TypeRef());
+        let listen = CGRequestListenEventAccess();
+        ax && listen
+    }
 }
 
 pub fn get_displays() -> Vec<DisplayInfo> {
@@ -56,9 +81,16 @@ pub fn start_capture(
     swallow_events: Arc<AtomicBool>,
     tx: mpsc::UnboundedSender<LocalInputEvent>,
 ) -> Result<()> {
+    // Prompt macOS on first launch so NoBorder registers in Privacy & Security lists
+    let _ = request_input_permissions();
+
     std::thread::Builder::new()
         .name("noborder-mac-tap".into())
         .spawn(move || {
+            while !has_input_permissions() {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+
             let events_of_interest = vec![
                 CGEventType::MouseMoved,
                 CGEventType::LeftMouseDown,
@@ -91,7 +123,8 @@ pub fn start_capture(
                     match etype {
                         CGEventType::MouseMoved
                         | CGEventType::LeftMouseDragged
-                        | CGEventType::RightMouseDragged => {
+                        | CGEventType::RightMouseDragged
+                        | CGEventType::OtherMouseDragged => {
                             let loc = event.location();
                             let dx = event.get_double_value_field(EventField::MOUSE_EVENT_DELTA_X) as f32;
                             let dy = event.get_double_value_field(EventField::MOUSE_EVENT_DELTA_Y) as f32;
@@ -184,26 +217,18 @@ pub fn inject_mouse_move_delta(dx: f32, dy: f32) {
     let Ok(src) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
         return;
     };
-    if let Ok(ev) = CGEvent::new(src.clone()) {
+    if let Ok(ev) = CGEvent::new(src) {
         let cur = ev.location();
-        let next = CGPoint::new(cur.x + dx as f64, cur.y + dy as f64);
-        if let Ok(move_ev) = CGEvent::new_mouse_event(
-            src,
-            CGEventType::MouseMoved,
-            next,
-            core_graphics::event::CGMouseButton::Left,
-        ) {
-            move_ev.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, NOBORDER_EVENT_TAG as i64);
-            move_ev.post(CGEventTapLocation::HID);
-        }
+        inject_mouse_move_abs(cur.x as f32 + dx, cur.y as f32 + dy);
     }
 }
 
 pub fn inject_mouse_move_abs(x: f32, y: f32) {
+    let pt = CGPoint::new(x as f64, y as f64);
+    let _ = CGDisplay::warp_mouse_cursor_position(pt);
     let Ok(src) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
         return;
     };
-    let pt = CGPoint::new(x as f64, y as f64);
     if let Ok(ev) = CGEvent::new_mouse_event(
         src,
         CGEventType::MouseMoved,
@@ -219,7 +244,9 @@ pub fn inject_mouse_button(button: MouseBtn, pressed: bool) {
     let Ok(src) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
         return;
     };
-    let cur = CGEvent::new(src.clone()).map(|e| e.location()).unwrap_or(CGPoint::new(0.0, 0.0));
+    let cur = CGEvent::new(src.clone())
+        .map(|e| e.location())
+        .unwrap_or(CGPoint::new(0.0, 0.0));
     let (etype, cg_btn) = match (button, pressed) {
         (MouseBtn::Left, true) => (CGEventType::LeftMouseDown, core_graphics::event::CGMouseButton::Left),
         (MouseBtn::Left, false) => (CGEventType::LeftMouseUp, core_graphics::event::CGMouseButton::Left),
@@ -300,14 +327,24 @@ fn mac_keycode_to_keycode(code: u16) -> KeyCode {
         20 => KeyCode::Digit3, 21 => KeyCode::Digit4, 23 => KeyCode::Digit5,
         22 => KeyCode::Digit6, 26 => KeyCode::Digit7, 28 => KeyCode::Digit8,
         25 => KeyCode::Digit9,
+        122 => KeyCode::F1, 120 => KeyCode::F2, 99 => KeyCode::F3, 118 => KeyCode::F4,
+        96 => KeyCode::F5, 97 => KeyCode::F6, 98 => KeyCode::F7, 100 => KeyCode::F8,
+        101 => KeyCode::F9, 109 => KeyCode::F10, 103 => KeyCode::F11, 111 => KeyCode::F12,
         53 => KeyCode::Escape, 48 => KeyCode::Tab, 57 => KeyCode::CapsLock,
         49 => KeyCode::Space, 36 => KeyCode::Enter, 51 => KeyCode::Backspace,
-        117 => KeyCode::Delete, 126 => KeyCode::ArrowUp, 125 => KeyCode::ArrowDown,
+        117 => KeyCode::Delete, 115 => KeyCode::Home, 119 => KeyCode::End,
+        116 => KeyCode::PageUp, 121 => KeyCode::PageDown,
+        126 => KeyCode::ArrowUp, 125 => KeyCode::ArrowDown,
         123 => KeyCode::ArrowLeft, 124 => KeyCode::ArrowRight,
         56 => KeyCode::ShiftLeft, 60 => KeyCode::ShiftRight,
         59 => KeyCode::ControlLeft, 62 => KeyCode::ControlRight,
         58 => KeyCode::AltLeft, 61 => KeyCode::AltRight,
         55 => KeyCode::MetaLeft, 54 => KeyCode::MetaRight,
+        27 => KeyCode::Minus, 24 => KeyCode::Equal,
+        33 => KeyCode::BracketLeft, 30 => KeyCode::BracketRight,
+        42 => KeyCode::Backslash, 41 => KeyCode::Semicolon,
+        39 => KeyCode::Quote, 50 => KeyCode::Backquote,
+        43 => KeyCode::Comma, 47 => KeyCode::Period, 44 => KeyCode::Slash,
         other => KeyCode::Unknown(other as u32),
     }
 }
@@ -325,14 +362,24 @@ fn keycode_to_mac(key: KeyCode) -> Option<u16> {
         KeyCode::Digit3 => 20, KeyCode::Digit4 => 21, KeyCode::Digit5 => 23,
         KeyCode::Digit6 => 22, KeyCode::Digit7 => 26, KeyCode::Digit8 => 28,
         KeyCode::Digit9 => 25,
+        KeyCode::F1 => 122, KeyCode::F2 => 120, KeyCode::F3 => 99, KeyCode::F4 => 118,
+        KeyCode::F5 => 96, KeyCode::F6 => 97, KeyCode::F7 => 98, KeyCode::F8 => 100,
+        KeyCode::F9 => 101, KeyCode::F10 => 109, KeyCode::F11 => 103, KeyCode::F12 => 111,
         KeyCode::Escape => 53, KeyCode::Tab => 48, KeyCode::CapsLock => 57,
         KeyCode::Space => 49, KeyCode::Enter => 36, KeyCode::Backspace => 51,
-        KeyCode::Delete => 117, KeyCode::ArrowUp => 126, KeyCode::ArrowDown => 125,
+        KeyCode::Delete => 117, KeyCode::Home => 115, KeyCode::End => 119,
+        KeyCode::PageUp => 116, KeyCode::PageDown => 121,
+        KeyCode::ArrowUp => 126, KeyCode::ArrowDown => 125,
         KeyCode::ArrowLeft => 123, KeyCode::ArrowRight => 124,
         KeyCode::ShiftLeft => 56, KeyCode::ShiftRight => 60,
         KeyCode::ControlLeft => 59, KeyCode::ControlRight => 62,
         KeyCode::AltLeft => 58, KeyCode::AltRight => 61,
         KeyCode::MetaLeft => 55, KeyCode::MetaRight => 54,
+        KeyCode::Minus => 27, KeyCode::Equal => 24,
+        KeyCode::BracketLeft => 33, KeyCode::BracketRight => 30,
+        KeyCode::Backslash => 42, KeyCode::Semicolon => 41,
+        KeyCode::Quote => 39, KeyCode::Backquote => 50,
+        KeyCode::Comma => 43, KeyCode::Period => 47, KeyCode::Slash => 44,
         _ => return None,
     })
 }

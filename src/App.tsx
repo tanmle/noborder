@@ -197,6 +197,11 @@ export default function App() {
     setState((prev) => (prev ? { ...prev, pin: newPin } : prev));
   }
 
+  async function handleRequestPermissions() {
+    const updated = await invoke<DashboardState>("request_permissions");
+    setState(updated);
+  }
+
   async function handleArrange() {
     const updated = await invoke<DashboardState>("arrange_layout");
     setState(updated);
@@ -503,7 +508,7 @@ export default function App() {
         <div className="card">
           <div className="card-title">
             <span>Updates</span>
-            <span className="peer-sub">v0.2.2</span>
+            <span className="peer-sub">v0.2.3</span>
           </div>
           <button
             className="btn"
@@ -563,12 +568,17 @@ export default function App() {
 
       <main className="main-area">
         {!state.has_permissions && (
-          <div className="perm-banner">
-            <AlertTriangle size={15} />
-            <span>
-              macOS Accessibility & Input Monitoring permissions required in
-              System Settings → Privacy & Security.
-            </span>
+          <div className="perm-banner" style={{ justifyContent: "space-between" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+              <AlertTriangle size={15} />
+              <span>
+                macOS Accessibility & Input Monitoring permissions required in
+                System Settings → Privacy & Security.
+              </span>
+            </div>
+            <button className="btn btn-primary" onClick={handleRequestPermissions}>
+              Grant Permissions
+            </button>
           </div>
         )}
 
