@@ -95,6 +95,13 @@ pub fn park_cursor_center() {
     windows::park_cursor_center();
 }
 
+pub fn set_cursor_hidden(hidden: bool) {
+    #[cfg(target_os = "windows")]
+    windows::set_cursor_hidden(hidden);
+    #[cfg(not(target_os = "windows"))]
+    let _ = hidden;
+}
+
 pub fn inject_mouse_button(button: MouseBtn, pressed: bool) {
     #[cfg(target_os = "windows")]
     windows::inject_mouse_button(button, pressed);

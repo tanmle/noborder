@@ -11,6 +11,9 @@ use windows_sys::Win32::Foundation::{BOOL, LPARAM, LRESULT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
 };
+use windows_sys::Win32::System::Threading::{
+    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+};
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -106,6 +109,7 @@ pub fn start_capture(
     std::thread::Builder::new()
         .name("noborder-win-hook".into())
         .spawn(|| unsafe {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
             let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), std::ptr::null_mut(), 0);
             let kbd_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kbd_hook_proc), std::ptr::null_mut(), 0);
             if mouse_hook.is_null() || kbd_hook.is_null() {
@@ -122,6 +126,7 @@ pub fn start_capture(
 
             UnhookWindowsHookEx(mouse_hook);
             UnhookWindowsHookEx(kbd_hook);
+            set_cursor_hidden(false);
         })
         .map_err(|e| anyhow!("Failed to spawn Windows hook thread: {}", e))?;
 
@@ -197,6 +202,21 @@ unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPA
                     let _ = state.tx.send(LocalInputEvent::MouseButton {
                         button: MouseBtn::Middle,
                         pressed: msg == WM_MBUTTONDOWN,
+                    });
+                    if swallow {
+                        return 1;
+                    }
+                }
+                WM_XBUTTONDOWN | WM_XBUTTONUP => {
+                    let xbutton = (ms.mouseData >> 16) as u16;
+                    let button = if xbutton == 1 {
+                        MouseBtn::Back
+                    } else {
+                        MouseBtn::Forward
+                    };
+                    let _ = state.tx.send(LocalInputEvent::MouseButton {
+                        button,
+                        pressed: msg == WM_XBUTTONDOWN,
                     });
                     if swallow {
                         return 1;
@@ -290,6 +310,34 @@ pub fn inject_mouse_move_delta(dx: f32, dy: f32) {
             },
         };
         SendInput(1, &input, size_of::<INPUT>() as i32);
+    }
+}
+
+pub fn set_cursor_hidden(hidden: bool) {
+    static IS_HIDDEN: AtomicBool = AtomicBool::new(false);
+    let was = IS_HIDDEN.swap(hidden, Ordering::SeqCst);
+    if was == hidden {
+        return;
+    }
+    unsafe {
+        if hidden {
+            let and_mask: [u8; 1] = [0xFF];
+            let xor_mask: [u8; 1] = [0x00];
+            let blank = CreateCursor(
+                std::ptr::null_mut(),
+                0,
+                0,
+                1,
+                1,
+                and_mask.as_ptr() as *const _,
+                xor_mask.as_ptr() as *const _,
+            );
+            if !blank.is_null() {
+                SetSystemCursor(blank, OCR_NORMAL);
+            }
+        } else {
+            SystemParametersInfoW(SPI_SETCURSORS, 0, std::ptr::null_mut(), 0);
+        }
     }
 }
 

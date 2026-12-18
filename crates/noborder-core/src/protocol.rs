@@ -1,7 +1,8 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub const PROTOCOL_VERSION: u16 = 1;
+/// Bump on any wire-format change; peers with different versions refuse to pair.
+pub const PROTOCOL_VERSION: u16 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PeerId(pub Uuid);
@@ -105,10 +106,12 @@ pub enum KeyCode {
 /// Fast unreliable datagrams (QUIC datagram) for ultra-low-latency pointer & scroll.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum DatagramPacket {
-    MouseMoveDelta {
+    /// Absolute cursor position in the receiver's OS coordinates. Idempotent,
+    /// so a lost or reordered datagram can never make the cursor drift.
+    MouseMoveAbs {
         seq: u32,
-        dx: f32,
-        dy: f32,
+        x: f32,
+        y: f32,
     },
     MouseScroll {
         seq: u32,
@@ -138,11 +141,11 @@ pub enum ControlPacket {
         accepted: bool,
         reason: Option<String>,
     },
+    /// The sender takes control of the receiver; place the cursor at `(x, y)`.
     EnterScreen {
         from_peer: PeerId,
-        /// Normalized 0.0..1.0 position along the entry edge (X for top/bottom, Y for left/right).
-        edge: ScreenEdge,
-        pos_norm: f32,
+        x: f32,
+        y: f32,
     },
     LeaveScreen,
     MouseButton {
@@ -176,6 +179,12 @@ pub enum ControlPacket {
         offset: u64,
         data: Vec<u8>,
         is_last: bool,
+    },
+    /// Screen arrangement sync: `(dx, dy)` is the receiver's offset relative to
+    /// the sender in the sender's canvas.
+    LayoutSync {
+        dx: f32,
+        dy: f32,
     },
     Ping {
         ts_micros: u64,

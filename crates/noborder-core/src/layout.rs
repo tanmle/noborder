@@ -2,6 +2,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::protocol::{DisplayInfo, OsKind, PeerId, ScreenEdge};
 
+/// Distance (in pixels) a landing cursor is placed inside the entry edge.
+/// Gives hysteresis so the pointer never ping-pongs between machines.
+pub const LANDING_INSET: f32 = 16.0;
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PeerLayoutNode {
     pub peer_id: PeerId,
@@ -14,10 +18,15 @@ pub struct PeerLayoutNode {
 }
 
 impl PeerLayoutNode {
-    /// Bounding box `(min_x, min_y, max_x, max_y)` in the shared NoBorder canvas.
+    /// Bounding box `(min_x, min_y, max_x, max_y)` in the shared canvas.
     pub fn bounds(&self) -> (f32, f32, f32, f32) {
         if self.displays.is_empty() {
-            return (self.offset_x, self.offset_y, self.offset_x + 1920.0, self.offset_y + 1080.0);
+            return (
+                self.offset_x,
+                self.offset_y,
+                self.offset_x + 1920.0,
+                self.offset_y + 1080.0,
+            );
         }
         let mut min_x = f32::MAX;
         let mut min_y = f32::MAX;
@@ -43,7 +52,8 @@ pub struct EdgeTransition {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct VirtualLayout {
     pub nodes: Vec<PeerLayoutNode>,
-    /// Dead-zone margin in pixels near screen corners to avoid accidental switching when clicking close/minimize buttons.
+    /// Corner margin (px) where switching is disabled, so clicking a window's
+    /// close/minimize button in the corner never throws the cursor away.
     pub corner_deadzone_px: f32,
 }
 
@@ -55,23 +65,40 @@ impl VirtualLayout {
         }
     }
 
+    pub fn node(&self, peer_id: PeerId) -> Option<&PeerLayoutNode> {
+        self.nodes.iter().find(|n| n.peer_id == peer_id)
+    }
+
+    /// Inserts a node (placed to the right of everything) or refreshes its metadata.
     pub fn upsert_node(&mut self, node: PeerLayoutNode) {
         if let Some(existing) = self.nodes.iter_mut().find(|n| n.peer_id == node.peer_id) {
             existing.name = node.name;
             existing.os = node.os;
             existing.displays = node.displays;
-        } else {
-            // Place new node cleanly to the right of existing nodes by default.
-            let next_x = self
-                .nodes
-                .iter()
-                .map(|n| n.bounds().2)
-                .fold(0.0_f32, f32::max);
-            let mut placed = node;
-            placed.offset_x = next_x;
-            placed.offset_y = 0.0;
-            self.nodes.push(placed);
+            return;
         }
+        let next_x = if self.nodes.is_empty() {
+            node.offset_x
+        } else {
+            self.nodes.iter().map(|n| n.bounds().2).fold(f32::MIN, f32::max)
+        };
+        let top_y = self
+            .nodes
+            .iter()
+            .map(|n| n.bounds().1)
+            .fold(f32::MAX, f32::min);
+        let mut placed = node;
+        if !self.nodes.is_empty() {
+            let rel_min_x = placed.bounds().0 - placed.offset_x;
+            let rel_min_y = placed.bounds().1 - placed.offset_y;
+            placed.offset_x = next_x - rel_min_x;
+            placed.offset_y = top_y - rel_min_y;
+        }
+        self.nodes.push(placed);
+    }
+
+    pub fn remove_node(&mut self, peer_id: PeerId) {
+        self.nodes.retain(|n| n.peer_id != peer_id);
     }
 
     pub fn move_node(&mut self, peer_id: PeerId, offset_x: f32, offset_y: f32) {
@@ -81,12 +108,76 @@ impl VirtualLayout {
         }
     }
 
-    pub fn remove_node(&mut self, peer_id: PeerId) {
-        self.nodes.retain(|n| n.peer_id != peer_id);
+    /// Offset of `to` relative to `from` (`to.offset - from.offset`).
+    pub fn peer_delta(&self, from: PeerId, to: PeerId) -> Option<(f32, f32)> {
+        let a = self.node(from)?;
+        let b = self.node(to)?;
+        Some((b.offset_x - a.offset_x, b.offset_y - a.offset_y))
     }
 
-    /// Checks whether a cursor at `(local_x, local_y)` moving by `(dx, dy)` on `current_peer`
-    /// crosses an edge into another peer's screen.
+    /// Applies an arrangement received from `sender`, where `(dx, dy)` is where
+    /// *we* sit relative to the sender in the sender's canvas.
+    pub fn apply_peer_delta(&mut self, self_id: PeerId, sender: PeerId, dx: f32, dy: f32) {
+        let Some(me) = self.node(self_id) else { return };
+        let (sx, sy) = (me.offset_x, me.offset_y);
+        self.move_node(sender, sx - dx, sy - dy);
+    }
+
+    /// Snaps a freshly dragged node flush against the closest edge of another
+    /// node, guaranteeing a shared border (otherwise the cursor can never cross).
+    pub fn snap_node(&mut self, peer_id: PeerId) {
+        let Some(idx) = self.nodes.iter().position(|n| n.peer_id == peer_id) else {
+            return;
+        };
+        if self.nodes.len() < 2 {
+            return;
+        }
+        let (nx0, ny0, nx1, ny1) = self.nodes[idx].bounds();
+        let (w, h) = (nx1 - nx0, ny1 - ny0);
+
+        let mut best: Option<(f32, f32, f32)> = None; // (distance, new_x0, new_y0)
+        for (i, o) in self.nodes.iter().enumerate() {
+            if i == idx {
+                continue;
+            }
+            let (ox0, oy0, ox1, oy1) = o.bounds();
+            let (ow, oh) = (ox1 - ox0, oy1 - oy0);
+            let min_ov_y = (h.min(oh) / 3.0).max(1.0);
+            let min_ov_x = (w.min(ow) / 3.0).max(1.0);
+
+            let mut y_side = ny0.clamp(oy0 - h + min_ov_y, oy1 - min_ov_y);
+            if (y_side - oy0).abs() < oh * 0.06 {
+                y_side = oy0;
+            } else if ((y_side + h) - oy1).abs() < oh * 0.06 {
+                y_side = oy1 - h;
+            }
+            let mut x_side = nx0.clamp(ox0 - w + min_ov_x, ox1 - min_ov_x);
+            if (x_side - ox0).abs() < ow * 0.06 {
+                x_side = ox0;
+            } else if ((x_side + w) - ox1).abs() < ow * 0.06 {
+                x_side = ox1 - w;
+            }
+
+            for (cx, cy) in [
+                (ox1, y_side),    // right of other
+                (ox0 - w, y_side), // left of other
+                (x_side, oy1),    // below other
+                (x_side, oy0 - h), // above other
+            ] {
+                let d = ((cx - nx0).powi(2) + (cy - ny0).powi(2)).sqrt();
+                if best.map_or(true, |(bd, _, _)| d < bd) {
+                    best = Some((d, cx, cy));
+                }
+            }
+        }
+
+        if let Some((_, x0, y0)) = best {
+            let node = &mut self.nodes[idx];
+            node.offset_x += x0 - nx0;
+            node.offset_y += y0 - ny0;
+        }
+    }
+
     pub fn check_edge_crossing(
         &self,
         current_peer: PeerId,
@@ -95,10 +186,25 @@ impl VirtualLayout {
         dx: f32,
         dy: f32,
     ) -> Option<EdgeTransition> {
-        self.check_edge_crossing_with_deadzone(current_peer, local_x, local_y, dx, dy, self.corner_deadzone_px)
+        self.check_edge_crossing_ex(
+            current_peer,
+            local_x,
+            local_y,
+            dx,
+            dy,
+            self.corner_deadzone_px,
+            false,
+        )
     }
 
-    pub fn check_edge_crossing_with_deadzone(
+    /// Detects whether a pointer at `(local_x, local_y)` on `current_peer`
+    /// moving by `(dx, dy)` leaves through an edge shared with another peer.
+    ///
+    /// * `strict = false` (local OS cursor): the OS clamps the cursor at the
+    ///   screen border, so sitting on the edge pixel without moving away counts.
+    /// * `strict = true` (virtual remote cursor): deltas are exact, so the
+    ///   pointer must actually move towards the edge.
+    pub fn check_edge_crossing_ex(
         &self,
         current_peer: PeerId,
         local_x: f32,
@@ -106,82 +212,76 @@ impl VirtualLayout {
         dx: f32,
         dy: f32,
         deadzone_px: f32,
+        strict: bool,
     ) -> Option<EdgeTransition> {
-        let current = self.nodes.iter().find(|n| n.peer_id == current_peer)?;
+        let current = self.node(current_peer)?;
         let (min_x, min_y, max_x, max_y) = current.bounds();
 
-        // Convert local cursor to shared canvas coordinates
         let cx = current.offset_x + local_x;
         let cy = current.offset_y + local_y;
         let nx = cx + dx;
         let ny = cy + dy;
 
-        let edge = if nx <= min_x && dx < 0.0 {
-            Some(ScreenEdge::Left)
-        } else if nx >= max_x - 1.0 && dx > 0.0 {
-            Some(ScreenEdge::Right)
-        } else if ny <= min_y && dy < 0.0 {
-            Some(ScreenEdge::Top)
-        } else if ny >= max_y - 1.0 && dy > 0.0 {
-            Some(ScreenEdge::Bottom)
-        } else {
-            None
-        }?;
+        let toward = |d: f32, positive: bool| {
+            if strict {
+                if positive {
+                    d > 0.0
+                } else {
+                    d < 0.0
+                }
+            } else if positive {
+                d >= 0.0
+            } else {
+                d <= 0.0
+            }
+        };
 
-        // Corner dead-zone guard
+        let edge = if nx <= min_x && toward(dx, false) {
+            ScreenEdge::Left
+        } else if nx >= max_x - 1.0 && toward(dx, true) {
+            ScreenEdge::Right
+        } else if ny <= min_y && toward(dy, false) {
+            ScreenEdge::Top
+        } else if ny >= max_y - 1.0 && toward(dy, true) {
+            ScreenEdge::Bottom
+        } else {
+            return None;
+        };
+
         if deadzone_px > 0.0 {
-            match edge {
+            let in_deadzone = match edge {
                 ScreenEdge::Left | ScreenEdge::Right => {
-                    if cy < min_y + deadzone_px || cy > max_y - deadzone_px {
-                        return None;
-                    }
+                    cy < min_y + deadzone_px || cy > max_y - deadzone_px
                 }
                 ScreenEdge::Top | ScreenEdge::Bottom => {
-                    if cx < min_x + deadzone_px || cx > max_x - deadzone_px {
-                        return None;
-                    }
+                    cx < min_x + deadzone_px || cx > max_x - deadzone_px
                 }
+            };
+            if in_deadzone {
+                return None;
             }
         }
 
-        // Find best adjacent peer along that edge
         let tolerance = 64.0;
         let mut best: Option<(f32, &PeerLayoutNode)> = None;
-
         for candidate in &self.nodes {
             if candidate.peer_id == current_peer {
                 continue;
             }
             let (c_min_x, c_min_y, c_max_x, c_max_y) = candidate.bounds();
             let (gap, overlaps) = match edge {
-                ScreenEdge::Right => (
-                    (c_min_x - max_x).abs(),
-                    cy >= c_min_y && cy <= c_max_y,
-                ),
-                ScreenEdge::Left => (
-                    (min_x - c_max_x).abs(),
-                    cy >= c_min_y && cy <= c_max_y,
-                ),
-                ScreenEdge::Bottom => (
-                    (c_min_y - max_y).abs(),
-                    cx >= c_min_x && cx <= c_max_x,
-                ),
-                ScreenEdge::Top => (
-                    (min_y - c_max_y).abs(),
-                    cx >= c_min_x && cx <= c_max_x,
-                ),
+                ScreenEdge::Right => ((c_min_x - max_x).abs(), cy >= c_min_y && cy < c_max_y),
+                ScreenEdge::Left => ((min_x - c_max_x).abs(), cy >= c_min_y && cy < c_max_y),
+                ScreenEdge::Bottom => ((c_min_y - max_y).abs(), cx >= c_min_x && cx < c_max_x),
+                ScreenEdge::Top => ((min_y - c_max_y).abs(), cx >= c_min_x && cx < c_max_x),
             };
-
-            if overlaps && gap <= tolerance {
-                if best.map_or(true, |(b_gap, _)| gap < b_gap) {
-                    best = Some((gap, candidate));
-                }
+            if overlaps && gap <= tolerance && best.map_or(true, |(g, _)| gap < g) {
+                best = Some((gap, candidate));
             }
         }
 
         let (_, target) = best?;
         let (t_min_x, t_min_y, t_max_x, t_max_y) = target.bounds();
-
         let pos_norm = match edge {
             ScreenEdge::Left | ScreenEdge::Right => {
                 ((cy - t_min_y) / (t_max_y - t_min_y).max(1.0)).clamp(0.0, 1.0)
@@ -198,33 +298,38 @@ impl VirtualLayout {
         })
     }
 
-    /// Computes the local (x, y) landing coordinates on a target peer given an entry edge and normalized position.
-    pub fn landing_coords(&self, target_peer: PeerId, entry_edge: ScreenEdge, pos_norm: f32) -> Option<(f32, f32)> {
-        let target = self.nodes.iter().find(|n| n.peer_id == target_peer)?;
+    /// Local (OS) coordinates where the pointer lands on `target_peer`.
+    pub fn landing_coords(
+        &self,
+        target_peer: PeerId,
+        entry_edge: ScreenEdge,
+        pos_norm: f32,
+    ) -> Option<(f32, f32)> {
+        let target = self.node(target_peer)?;
         let (min_x, min_y, max_x, max_y) = target.bounds();
-        let norm = pos_norm.clamp(0.05, 0.95);
-        let inset = 20.0;
+        let norm = pos_norm.clamp(0.0, 1.0);
+        let along_y = (min_y + norm * (max_y - min_y)).clamp(min_y, max_y - 1.0);
+        let along_x = (min_x + norm * (max_x - min_x)).clamp(min_x, max_x - 1.0);
 
         let (canvas_x, canvas_y) = match entry_edge {
-            ScreenEdge::Left => (min_x + inset, min_y + norm * (max_y - min_y)),
-            ScreenEdge::Right => (max_x - inset, min_y + norm * (max_y - min_y)),
-            ScreenEdge::Top => (min_x + norm * (max_x - min_x), min_y + inset),
-            ScreenEdge::Bottom => (min_x + norm * (max_x - min_x), max_y - inset),
+            ScreenEdge::Left => (min_x + LANDING_INSET, along_y),
+            ScreenEdge::Right => (max_x - 1.0 - LANDING_INSET, along_y),
+            ScreenEdge::Top => (along_x, min_y + LANDING_INSET),
+            ScreenEdge::Bottom => (along_x, max_y - 1.0 - LANDING_INSET),
         };
-
         Some((canvas_x - target.offset_x, canvas_y - target.offset_y))
     }
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn make_node(name: &str, os: OsKind, w: f32, h: f32, ox: f32, oy: f32) -> PeerLayoutNode {
+    pub fn make_node(name: &str, w: f32, h: f32, ox: f32, oy: f32) -> PeerLayoutNode {
         PeerLayoutNode {
             peer_id: PeerId::new(),
             name: name.into(),
-            os,
+            os: OsKind::Windows,
             offset_x: ox,
             offset_y: oy,
             displays: vec![DisplayInfo {
@@ -243,10 +348,9 @@ mod tests {
     #[test]
     fn crosses_right_edge_into_mac() {
         let mut layout = VirtualLayout::new();
-        let win = make_node("WinPC", OsKind::Windows, 1920.0, 1080.0, 0.0, 0.0);
-        let mac = make_node("MacBook", OsKind::MacOS, 1512.0, 982.0, 1920.0, 0.0);
-        let win_id = win.peer_id;
-        let mac_id = mac.peer_id;
+        let win = make_node("WinPC", 1920.0, 1080.0, 0.0, 0.0);
+        let mac = make_node("MacBook", 1512.0, 982.0, 1920.0, 0.0);
+        let (win_id, mac_id) = (win.peer_id, mac.peer_id);
         layout.nodes.push(win);
         layout.nodes.push(mac);
 
@@ -259,16 +363,123 @@ mod tests {
     }
 
     #[test]
-    fn respects_corner_deadzone() {
+    fn no_crossing_where_screens_do_not_overlap() {
         let mut layout = VirtualLayout::new();
-        let win = make_node("WinPC", OsKind::Windows, 1920.0, 1080.0, 0.0, 0.0);
-        let mac = make_node("MacBook", OsKind::MacOS, 1512.0, 982.0, 1920.0, 0.0);
+        let win = make_node("WinPC", 1920.0, 1080.0, 0.0, 0.0);
+        let mac = make_node("MacBook", 1512.0, 982.0, 1920.0, 0.0);
         let win_id = win.peer_id;
         layout.nodes.push(win);
         layout.nodes.push(mac);
+        assert!(layout.check_edge_crossing(win_id, 1919.0, 1000.0, 5.0, 0.0).is_none());
+    }
 
-        // Top-right corner (y = 8.0 < 24.0 deadzone) should NOT switch
-        let t = layout.check_edge_crossing(win_id, 1918.0, 8.0, 5.0, 0.0);
-        assert!(t.is_none());
+    #[test]
+    fn respects_corner_deadzone() {
+        let mut layout = VirtualLayout::new();
+        let win = make_node("WinPC", 1920.0, 1080.0, 0.0, 0.0);
+        let mac = make_node("MacBook", 1512.0, 982.0, 1920.0, 0.0);
+        let win_id = win.peer_id;
+        layout.nodes.push(win);
+        layout.nodes.push(mac);
+        assert!(layout.check_edge_crossing(win_id, 1918.0, 8.0, 5.0, 0.0).is_none());
+    }
+
+    #[test]
+    fn clamped_os_cursor_on_edge_pixel_still_crosses() {
+        let mut layout = VirtualLayout::new();
+        let a = make_node("A", 1920.0, 1080.0, 0.0, 0.0);
+        let b = make_node("B", 1920.0, 1080.0, 1920.0, 0.0);
+        let (a_id, b_id) = (a.peer_id, b.peer_id);
+        layout.nodes.push(a);
+        layout.nodes.push(b);
+        // Windows reports an unchanged position when the cursor is pinned to the border.
+        let t = layout.check_edge_crossing(a_id, 1919.0, 540.0, 0.0, 0.0).unwrap();
+        assert_eq!(t.target_peer, b_id);
+        // ...but strict mode (virtual cursor) requires real movement.
+        assert!(layout
+            .check_edge_crossing_ex(a_id, 1919.0, 540.0, 0.0, 3.0, 0.0, true)
+            .is_none());
+    }
+
+    #[test]
+    fn upsert_places_new_node_flush_right() {
+        let mut layout = VirtualLayout::new();
+        let a = make_node("A", 1920.0, 1080.0, 0.0, 0.0);
+        let b = make_node("B", 2560.0, 1440.0, 0.0, 0.0);
+        let b_id = b.peer_id;
+        layout.upsert_node(a);
+        layout.upsert_node(b);
+        let n = layout.node(b_id).unwrap();
+        assert_eq!((n.offset_x, n.offset_y), (1920.0, 0.0));
+    }
+
+    #[test]
+    fn snap_makes_dropped_node_share_an_edge() {
+        let mut layout = VirtualLayout::new();
+        let a = make_node("A", 1920.0, 1080.0, 0.0, 0.0);
+        let b = make_node("B", 1920.0, 1080.0, 1850.0, 230.0);
+        let (a_id, b_id) = (a.peer_id, b.peer_id);
+        layout.nodes.push(a);
+        layout.nodes.push(b);
+        layout.snap_node(b_id);
+        let n = layout.node(b_id).unwrap();
+        assert_eq!(n.offset_x, 1920.0);
+        assert_eq!(n.offset_y, 230.0);
+        assert!(layout.check_edge_crossing(a_id, 1919.0, 600.0, 2.0, 0.0).is_some());
+    }
+
+    #[test]
+    fn snap_pulls_far_away_node_into_overlap_and_aligns_tops() {
+        let mut layout = VirtualLayout::new();
+        let a = make_node("A", 1920.0, 1080.0, 0.0, 0.0);
+        let b = make_node("B", 1920.0, 1080.0, 2100.0, 40.0);
+        let b_id = b.peer_id;
+        layout.nodes.push(a);
+        layout.nodes.push(b);
+        layout.snap_node(b_id);
+        let n = layout.node(b_id).unwrap();
+        assert_eq!((n.offset_x, n.offset_y), (1920.0, 0.0));
+    }
+
+    #[test]
+    fn snap_supports_vertical_stacking() {
+        let mut layout = VirtualLayout::new();
+        let a = make_node("A", 1920.0, 1080.0, 0.0, 0.0);
+        let b = make_node("B", 1920.0, 1080.0, 30.0, -1150.0);
+        let b_id = b.peer_id;
+        layout.nodes.push(a);
+        layout.nodes.push(b);
+        layout.snap_node(b_id);
+        let n = layout.node(b_id).unwrap();
+        assert_eq!((n.offset_x, n.offset_y), (0.0, -1080.0));
+    }
+
+    #[test]
+    fn arrangement_sync_mirrors_between_machines() {
+        // Machine A's view: A at 0, B to its right.
+        let mut on_a = VirtualLayout::new();
+        let a = make_node("A", 1920.0, 1080.0, 0.0, 0.0);
+        let b = make_node("B", 1920.0, 1080.0, 1920.0, 0.0);
+        let (a_id, b_id) = (a.peer_id, b.peer_id);
+        on_a.nodes.push(a.clone());
+        on_a.nodes.push(b.clone());
+
+        // Machine B's independent default view: B at 0, A placed to the right (wrong!).
+        let mut on_b = VirtualLayout::new();
+        let mut b_self = b.clone();
+        b_self.offset_x = 0.0;
+        on_b.nodes.push(b_self);
+        let mut a_remote = a.clone();
+        a_remote.offset_x = 1920.0;
+        on_b.nodes.push(a_remote);
+
+        let (dx, dy) = on_a.peer_delta(a_id, b_id).unwrap();
+        on_b.apply_peer_delta(b_id, a_id, dx, dy);
+
+        let a_on_b = on_b.node(a_id).unwrap();
+        assert_eq!((a_on_b.offset_x, a_on_b.offset_y), (-1920.0, 0.0));
+        // Moving left on B now correctly reaches A.
+        let t = on_b.check_edge_crossing(b_id, 0.0, 540.0, -3.0, 0.0).unwrap();
+        assert_eq!(t.target_peer, a_id);
     }
 }

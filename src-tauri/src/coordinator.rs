@@ -3,16 +3,17 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::Result;
 use noborder_clipboard::{ClipboardEvent, ClipboardManager, FileTransferManager};
 use noborder_core::{
-    translate_key_for_os, ControlPacket, DatagramPacket, OsKind, PeerId,
-    PeerLayoutNode, VirtualLayout,
+    translate_key_for_os, ControlPacket, DatagramPacket, InputRouter, MouseBtn, OsKind, PeerId,
+    PeerLayoutNode, RouteAction, VirtualLayout,
 };
 use noborder_input::{
     get_displays, has_input_permissions, inject_key, inject_mouse_button, inject_mouse_move_abs,
-    inject_mouse_move_delta, inject_mouse_scroll, park_cursor_center, release_all_modifiers,
+    inject_mouse_scroll, park_cursor_center, release_all_modifiers, set_cursor_hidden,
     start_capture, LocalInputEvent,
 };
 use noborder_net::{
@@ -97,17 +98,17 @@ pub struct Coordinator {
     clipboard: Arc<ClipboardManager>,
     files: Arc<FileTransferManager>,
     layout: Arc<RwLock<VirtualLayout>>,
+    router: Arc<RwLock<InputRouter>>,
     settings: Arc<RwLock<AppSettings>>,
     discovered: Arc<RwLock<Vec<DiscoveredPeer>>>,
     peer_statuses: Arc<RwLock<HashMap<PeerId, PeerStatusDto>>>,
     pending_pairs: Arc<RwLock<Vec<PendingPairDto>>>,
-    active_peer: Arc<RwLock<PeerId>>,
-    remote_cursor: Arc<RwLock<(f32, f32)>>,
-    last_switch: Arc<RwLock<std::time::Instant>>,
     manually_disconnected: Arc<RwLock<HashSet<PeerId>>>,
     swallow_local: Arc<AtomicBool>,
     remote_controlled: Arc<AtomicBool>,
+    buttons_mask: AtomicU32,
     seq: AtomicU32,
+    epoch: Instant,
     port: u16,
     state_path: PathBuf,
 }
@@ -131,7 +132,7 @@ impl Coordinator {
             settings.device_name.clone(),
             displays.clone(),
             DEFAULT_PORT,
-            trusted_set,
+            trusted_set.clone(),
             net_tx.clone(),
         )
         .await
@@ -143,7 +144,7 @@ impl Coordinator {
                     settings.device_name.clone(),
                     displays.clone(),
                     0,
-                    HashSet::new(),
+                    trusted_set,
                     net_tx,
                 )
                 .await?
@@ -197,22 +198,22 @@ impl Coordinator {
             clipboard,
             files,
             layout: Arc::new(RwLock::new(layout)),
+            router: Arc::new(RwLock::new(InputRouter::new(self_id))),
             settings: Arc::new(RwLock::new(settings)),
             discovered: Arc::new(RwLock::new(Vec::new())),
             peer_statuses: Arc::new(RwLock::new(HashMap::new())),
             pending_pairs: Arc::new(RwLock::new(Vec::new())),
-            active_peer: Arc::new(RwLock::new(self_id)),
-            remote_cursor: Arc::new(RwLock::new((0.0, 0.0))),
-            last_switch: Arc::new(RwLock::new(std::time::Instant::now() - std::time::Duration::from_secs(5))),
             manually_disconnected: Arc::new(RwLock::new(HashSet::new())),
             swallow_local,
             remote_controlled: Arc::new(AtomicBool::new(false)),
+            buttons_mask: AtomicU32::new(0),
             seq: AtomicU32::new(1),
+            epoch: Instant::now(),
             port,
             state_path,
         });
 
-        // 1. Discovery updates + auto-connect to already-trusted peers
+        // 1. Discovery updates + auto-connect to trusted peers
         {
             let c = Arc::clone(&coord);
             let app_c = app.clone();
@@ -220,10 +221,9 @@ impl Coordinator {
                 while let Some(list) = mdns_rx.recv().await {
                     *c.discovered.write() = list.clone();
                     let trusted = c.net.trusted_peers();
-                    let connected = c.net.connected_peers();
                     for d in &list {
                         if trusted.contains(&d.peer_id)
-                            && !connected.contains(&d.peer_id)
+                            && !c.net.is_connected(d.peer_id)
                             && !c.manually_disconnected.read().contains(&d.peer_id)
                         {
                             let net_c = c.net.clone();
@@ -238,7 +238,7 @@ impl Coordinator {
             });
         }
 
-        // 2. Local input -> edge crossing + non-blocking remote forwarding
+        // 2. Local input -> InputRouter + ordered/datagram forwarding
         {
             let c = Arc::clone(&coord);
             let app_c = app.clone();
@@ -249,7 +249,7 @@ impl Coordinator {
             });
         }
 
-        // 3. Network events -> inject remote input / handle transitions / clipboard / files
+        // 3. Network events
         {
             let c = Arc::clone(&coord);
             let app_c = app.clone();
@@ -260,7 +260,7 @@ impl Coordinator {
             });
         }
 
-        // 4. Local clipboard -> broadcast to connected peers
+        // 4. Local clipboard -> broadcast over bulk lane
         {
             let c = Arc::clone(&coord);
             tokio::spawn(async move {
@@ -282,7 +282,7 @@ impl Coordinator {
                             }
                         }
                     };
-                    c.net.broadcast_control(&pkt).await;
+                    c.net.broadcast_bulk(&pkt).await;
                 }
             });
         }
@@ -301,7 +301,7 @@ impl Coordinator {
             pin: self.net.pin(),
             port: self.port,
             has_permissions: has_input_permissions(),
-            active_peer_id: self.active_peer.read().0.to_string(),
+            active_peer_id: self.router.read().active().0.to_string(),
             layout: self.layout.read().clone(),
             discovered: self.discovered.read().clone(),
             peers: self.peer_statuses.read().values().cloned().collect(),
@@ -316,16 +316,6 @@ impl Coordinator {
         Ok(peer_id.0.to_string())
     }
 
-    pub fn disconnect_peer(&self, peer_id: PeerId) {
-        self.manually_disconnected.write().insert(peer_id);
-        if *self.active_peer.read() == peer_id {
-            *self.active_peer.write() = self.self_id;
-            self.swallow_local.store(false, Ordering::Relaxed);
-            release_all_modifiers();
-        }
-        self.net.disconnect_peer(peer_id);
-    }
-
     pub fn respond_to_pair(&self, peer_id: PeerId, accept: bool) {
         self.pending_pairs
             .write()
@@ -333,8 +323,33 @@ impl Coordinator {
         self.net.respond_to_pair(peer_id, accept);
     }
 
+    pub fn disconnect_peer(&self, peer_id: PeerId) {
+        self.manually_disconnected.write().insert(peer_id);
+        if self.router.read().active() == peer_id {
+            self.return_home(None);
+        }
+        self.remote_controlled.store(false, Ordering::Relaxed);
+        self.net.disconnect_peer(peer_id);
+    }
+
     pub fn move_layout_node(&self, peer_id: PeerId, offset_x: f32, offset_y: f32) {
-        self.layout.write().move_node(peer_id, offset_x, offset_y);
+        let syncs: Vec<(PeerId, f32, f32)> = {
+            let mut layout = self.layout.write();
+            layout.move_node(peer_id, offset_x, offset_y);
+            layout.snap_node(peer_id);
+            self.net
+                .connected_peers()
+                .into_iter()
+                .filter_map(|pid| {
+                    layout
+                        .peer_delta(self.self_id, pid)
+                        .map(|(dx, dy)| (pid, dx, dy))
+                })
+                .collect()
+        };
+        for (pid, dx, dy) in syncs {
+            let _ = self.net.send_control(pid, ControlPacket::LayoutSync { dx, dy });
+        }
     }
 
     pub fn update_settings(&self, new_settings: AppSettings) {
@@ -349,7 +364,7 @@ impl Coordinator {
     pub async fn send_file(&self, peer_id: PeerId, path: PathBuf) -> Result<()> {
         let packets = self.files.prepare_outgoing(&path)?;
         for pkt in packets {
-            self.net.send_control(peer_id, &pkt).await?;
+            self.net.send_bulk(peer_id, &pkt).await?;
         }
         Ok(())
     }
@@ -364,143 +379,145 @@ impl Coordinator {
         }
     }
 
-    fn switch_back_to_self(&self, from_peer: PeerId, lx: Option<f32>, ly: Option<f32>, app: &AppHandle) {
-        *self.last_switch.write() = std::time::Instant::now();
-        *self.active_peer.write() = self.self_id;
+    fn now_ms(&self) -> u64 {
+        self.epoch.elapsed().as_millis() as u64
+    }
+
+    fn return_home(&self, landing: Option<(f32, f32)>) {
+        let prev = self.router.write().reset_to_local(self.now_ms());
         self.swallow_local.store(false, Ordering::Relaxed);
+        set_cursor_hidden(false);
         release_all_modifiers();
-        if let (Some(x), Some(y)) = (lx, ly) {
-            inject_mouse_move_abs(x, y);
+        if let Some((lx, ly)) = landing {
+            inject_mouse_move_abs(lx, ly);
         }
-        let net = self.net.clone();
-        tokio::spawn(async move {
-            let _ = net.send_control(from_peer, &ControlPacket::LeaveScreen).await;
-        });
-        let _ = app.emit("noborder://state", self.snapshot());
+        if let Some(peer) = prev {
+            let _ = self.net.send_control(peer, ControlPacket::LeaveScreen);
+        }
     }
 
     fn handle_local_input(&self, ev: LocalInputEvent, app: &AppHandle) {
-        let active = *self.active_peer.read();
         let locked = self.settings.read().lock_to_current_screen;
+        let now_ms = self.now_ms();
 
-        if active == self.self_id {
-            if locked || self.remote_controlled.load(Ordering::Relaxed) || self.last_switch.read().elapsed().as_millis() < 250 {
-                return;
-            }
-            if let LocalInputEvent::MouseMove { x, y, dx, dy } = ev {
-                let layout = self.layout.read();
-                if let Some(t) = layout.check_edge_crossing(self.self_id, x, y, dx, dy) {
-                    if let Some((rx, ry)) = layout.landing_coords(t.target_peer, t.entry_edge, t.pos_norm) {
-                        *self.remote_cursor.write() = (rx, ry);
-                    }
-                    drop(layout);
-
-                    *self.last_switch.write() = std::time::Instant::now();
-                    *self.active_peer.write() = t.target_peer;
-                    self.swallow_local.store(true, Ordering::Relaxed);
-                    park_cursor_center();
-                    let net = self.net.clone();
-                    let self_id = self.self_id;
-                    tokio::spawn(async move {
-                        let _ = net
-                            .send_control(
-                                t.target_peer,
-                                &ControlPacket::EnterScreen {
-                                    from_peer: self_id,
-                                    edge: t.entry_edge,
-                                    pos_norm: t.pos_norm,
-                                },
-                            )
-                            .await;
-                    });
-                    let _ = app.emit("noborder://state", self.snapshot());
-                }
-            }
-            return;
-        }
-
-        // Controlling a remote peer
-        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         match ev {
-            LocalInputEvent::MouseMove { dx, dy, .. } => {
-                if dx.abs() < 0.01 && dy.abs() < 0.01 {
+            LocalInputEvent::MouseMove { x, y, dx, dy } => {
+                if locked && !self.router.read().is_remote() {
                     return;
                 }
-                let (rx, ry) = *self.remote_cursor.read();
-                let layout = self.layout.read();
+                if self.remote_controlled.load(Ordering::Relaxed) && !self.router.read().is_remote() {
+                    return;
+                }
 
-                // Check if remote cursor crossed back into our screen (0 deadzone so corners never trap the cursor!)
-                if self.last_switch.read().elapsed().as_millis() >= 250 {
-                    if let Some(t) = layout.check_edge_crossing_with_deadzone(active, rx, ry, dx, dy, 0.0) {
-                        if t.target_peer == self.self_id {
-                            let landing = layout.landing_coords(self.self_id, t.entry_edge, t.pos_norm);
-                            drop(layout);
-                            self.switch_back_to_self(
-                                active,
-                                landing.map(|p| p.0),
-                                landing.map(|p| p.1),
-                                app,
-                            );
-                            return;
-                        }
+                let buttons_down = self.buttons_mask.load(Ordering::Relaxed) != 0;
+                let action = {
+                    let layout = self.layout.read();
+                    self.router
+                        .write()
+                        .on_move(&layout, x, y, dx, dy, buttons_down, now_ms)
+                };
+
+                match action {
+                    RouteAction::None => {}
+                    RouteAction::Enter { peer, x, y } => {
+                        self.swallow_local.store(true, Ordering::Relaxed);
+                        set_cursor_hidden(true);
+                        park_cursor_center();
+                        let _ = self.net.send_control(
+                            peer,
+                            ControlPacket::EnterScreen {
+                                from_peer: self.self_id,
+                                x,
+                                y,
+                            },
+                        );
+                        let _ = app.emit("noborder://state", self.snapshot());
+                    }
+                    RouteAction::Move { peer, x, y } => {
+                        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+                        let _ = self
+                            .net
+                            .send_datagram(peer, &DatagramPacket::MouseMoveAbs { seq, x, y });
+                    }
+                    RouteAction::Return { from, x, y } => {
+                        self.swallow_local.store(false, Ordering::Relaxed);
+                        set_cursor_hidden(false);
+                        release_all_modifiers();
+                        inject_mouse_move_abs(x, y);
+                        let _ = self.net.send_control(from, ControlPacket::LeaveScreen);
+                        let _ = app.emit("noborder://state", self.snapshot());
+                    }
+                    RouteAction::Hop { from, to, x, y } => {
+                        let _ = self.net.send_control(from, ControlPacket::LeaveScreen);
+                        let _ = self.net.send_control(
+                            to,
+                            ControlPacket::EnterScreen {
+                                from_peer: self.self_id,
+                                x,
+                                y,
+                            },
+                        );
+                        let _ = app.emit("noborder://state", self.snapshot());
                     }
                 }
-
-                // Clamp remote_cursor inside active peer's bounds
-                if let Some(node) = layout.nodes.iter().find(|n| n.peer_id == active) {
-                    let (min_x, min_y, max_x, max_y) = node.bounds();
-                    let nx = (node.offset_x + rx + dx).clamp(min_x, max_x - 1.0) - node.offset_x;
-                    let ny = (node.offset_y + ry + dy).clamp(min_y, max_y - 1.0) - node.offset_y;
-                    *self.remote_cursor.write() = (nx, ny);
-                }
-                drop(layout);
-
-                let _ = self
-                    .net
-                    .send_datagram(active, &DatagramPacket::MouseMoveDelta { seq, dx, dy });
-            }
-            LocalInputEvent::MouseScroll { dx, dy, is_pixel } => {
-                let _ = self
-                    .net
-                    .send_datagram(active, &DatagramPacket::MouseScroll { seq, dx, dy, is_pixel });
             }
             LocalInputEvent::MouseButton { button, pressed } => {
-                let net = self.net.clone();
-                tokio::spawn(async move {
-                    let _ = net
-                        .send_control(active, &ControlPacket::MouseButton { button, pressed })
-                        .await;
-                });
+                let bit = match button {
+                    MouseBtn::Left => 1,
+                    MouseBtn::Right => 2,
+                    MouseBtn::Middle => 4,
+                    MouseBtn::Back => 8,
+                    MouseBtn::Forward => 16,
+                };
+                if pressed {
+                    self.buttons_mask.fetch_or(bit, Ordering::Relaxed);
+                } else {
+                    self.buttons_mask.fetch_and(!bit, Ordering::Relaxed);
+                }
+                let active = self.router.read().active();
+                if active != self.self_id {
+                    let _ = self
+                        .net
+                        .send_control(active, ControlPacket::MouseButton { button, pressed });
+                }
+            }
+            LocalInputEvent::MouseScroll { dx, dy, is_pixel } => {
+                let active = self.router.read().active();
+                if active != self.self_id {
+                    let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+                    let _ = self
+                        .net
+                        .send_datagram(active, &DatagramPacket::MouseScroll { seq, dx, dy, is_pixel });
+                }
             }
             LocalInputEvent::Key {
                 key,
                 pressed,
                 modifiers,
             } => {
-                // Ctrl+Alt+Esc failsafe returns control to local machine immediately
+                let active = self.router.read().active();
+                if active == self.self_id {
+                    return;
+                }
+                // Ctrl+Alt+Esc emergency return home
                 if pressed
                     && key == noborder_core::KeyCode::Escape
                     && modifiers.ctrl
                     && modifiers.alt
                 {
-                    self.switch_back_to_self(active, None, None, app);
+                    self.return_home(None);
+                    let _ = app.emit("noborder://state", self.snapshot());
                     return;
                 }
-
-                let net = self.net.clone();
-                tokio::spawn(async move {
-                    let _ = net
-                        .send_control(
-                            active,
-                            &ControlPacket::KeyEvent {
-                                key,
-                                pressed,
-                                modifiers,
-                                source_os: OsKind::current(),
-                            },
-                        )
-                        .await;
-                });
+                let _ = self.net.send_control(
+                    active,
+                    ControlPacket::KeyEvent {
+                        key,
+                        pressed,
+                        modifiers,
+                        source_os: OsKind::current(),
+                    },
+                );
             }
         }
     }
@@ -537,6 +554,7 @@ impl Coordinator {
                 displays,
                 addr,
             } => {
+                self.manually_disconnected.write().remove(&peer_id);
                 self.layout.write().upsert_node(PeerLayoutNode {
                     peer_id,
                     name: name.clone(),
@@ -558,11 +576,15 @@ impl Coordinator {
                 );
                 let _ = app.emit("noborder://state", self.snapshot());
             }
-            NetEvent::PeerDisconnected { peer_id } => {
-                if *self.active_peer.read() == peer_id {
-                    *self.active_peer.write() = self.self_id;
-                    self.swallow_local.store(false, Ordering::Relaxed);
-                    release_all_modifiers();
+            NetEvent::PeerDisconnected {
+                peer_id,
+                user_initiated,
+            } => {
+                if user_initiated {
+                    self.manually_disconnected.write().insert(peer_id);
+                }
+                if self.router.read().active() == peer_id {
+                    self.return_home(None);
                 }
                 self.remote_controlled.store(false, Ordering::Relaxed);
                 self.layout.write().remove_node(peer_id);
@@ -576,27 +598,28 @@ impl Coordinator {
                 let _ = app.emit("noborder://state", self.snapshot());
             }
             NetEvent::Datagram { packet, .. } => match packet {
-                DatagramPacket::MouseMoveDelta { dx, dy, .. } => {
-                    inject_mouse_move_delta(dx, dy);
+                DatagramPacket::MouseMoveAbs { x, y, .. } => {
+                    inject_mouse_move_abs(x, y);
                 }
                 DatagramPacket::MouseScroll { dx, dy, is_pixel, .. } => {
                     inject_mouse_scroll(dx, dy, is_pixel);
                 }
             },
-            NetEvent::Control { packet, .. } => match packet {
-                ControlPacket::EnterScreen { edge, pos_norm, .. } => {
+            NetEvent::Control { from, packet } => match packet {
+                ControlPacket::EnterScreen { x, y, .. } => {
                     self.remote_controlled.store(true, Ordering::Relaxed);
-                    if let Some((lx, ly)) =
-                        self.layout.read().landing_coords(self.self_id, edge, pos_norm)
-                    {
-                        inject_mouse_move_abs(lx, ly);
-                    }
+                    inject_mouse_move_abs(x, y);
                 }
                 ControlPacket::LeaveScreen => {
                     self.remote_controlled.store(false, Ordering::Relaxed);
-                    *self.active_peer.write() = self.self_id;
-                    self.swallow_local.store(false, Ordering::Relaxed);
+                    if self.router.read().active() == from {
+                        self.return_home(None);
+                    }
                     release_all_modifiers();
+                    let _ = app.emit("noborder://state", self.snapshot());
+                }
+                ControlPacket::LayoutSync { dx, dy } => {
+                    self.layout.write().apply_peer_delta(self.self_id, from, dx, dy);
                     let _ = app.emit("noborder://state", self.snapshot());
                 }
                 ControlPacket::MouseButton { button, pressed } => {

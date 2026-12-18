@@ -69,6 +69,7 @@ pub fn start_capture(
                 CGEventType::OtherMouseUp,
                 CGEventType::LeftMouseDragged,
                 CGEventType::RightMouseDragged,
+                CGEventType::OtherMouseDragged,
                 CGEventType::ScrollWheel,
                 CGEventType::KeyDown,
                 CGEventType::KeyUp,

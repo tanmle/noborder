@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
@@ -10,7 +10,7 @@ use noborder_core::{
     DatagramPacket, DisplayInfo, OsKind, PeerId, PROTOCOL_VERSION,
 };
 use parking_lot::RwLock;
-use quinn::{Connection, Endpoint};
+use quinn::{Connection, ConnectionError, Endpoint, RecvStream};
 use rand::Rng;
 use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
@@ -19,6 +19,12 @@ use tracing::{debug, info, warn};
 use crate::tls::{generate_self_signed_identity, make_client_config, make_server_config};
 
 pub const DEFAULT_PORT: u16 = 29483;
+const USER_DISCONNECT: &[u8] = b"user_disconnect";
+const MAX_FRAME: usize = 64 * 1024 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Covers the time a human needs to click "Allow" on the other machine.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(45);
+const APPROVAL_TIMEOUT: Duration = Duration::from_secs(40);
 
 #[derive(Debug, Clone)]
 pub enum NetEvent {
@@ -31,6 +37,8 @@ pub enum NetEvent {
     },
     PeerDisconnected {
         peer_id: PeerId,
+        /// True when the other side pressed "Disconnect" (don't auto-reconnect).
+        user_initiated: bool,
     },
     PairSuccess {
         peer_id: PeerId,
@@ -74,6 +82,14 @@ pub fn compute_pin_hmac(pin: &str, a: PeerId, b: PeerId) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+/// One live connection to a peer.
+struct PeerLink {
+    conn: Connection,
+    /// Ordered input lane: a single long-lived QUIC stream, so key down/up and
+    /// clicks always arrive in the exact order they were produced.
+    ctrl_tx: mpsc::UnboundedSender<ControlPacket>,
+}
+
 #[derive(Clone)]
 pub struct NetNode {
     inner: Arc<NetNodeInner>,
@@ -87,9 +103,16 @@ struct NetNodeInner {
     local_pin: RwLock<String>,
     trusted_peers: RwLock<HashSet<PeerId>>,
     pending_approvals: RwLock<HashMap<PeerId, oneshot::Sender<bool>>>,
-    connections: RwLock<HashMap<PeerId, Connection>>,
+    links: RwLock<HashMap<PeerId, PeerLink>>,
     endpoint: Endpoint,
     events_tx: mpsc::UnboundedSender<NetEvent>,
+}
+
+struct PeerHello {
+    peer_id: PeerId,
+    name: String,
+    os: OsKind,
+    displays: Vec<DisplayInfo>,
 }
 
 impl NetNode {
@@ -109,19 +132,17 @@ impl NetNode {
         let mut endpoint = Endpoint::server(server_config, bind_addr)
             .with_context(|| format!("Failed to bind QUIC endpoint on {}", bind_addr))?;
         endpoint.set_default_client_config(client_config);
-
         let actual_port = endpoint.local_addr()?.port();
-        let pin = generate_pin();
 
         let inner = Arc::new(NetNodeInner {
             self_id,
             self_name: RwLock::new(self_name),
             self_os: OsKind::current(),
             self_displays: RwLock::new(self_displays),
-            local_pin: RwLock::new(pin),
+            local_pin: RwLock::new(generate_pin()),
             trusted_peers: RwLock::new(trusted_peers),
             pending_approvals: RwLock::new(HashMap::new()),
-            connections: RwLock::new(HashMap::new()),
+            links: RwLock::new(HashMap::new()),
             endpoint,
             events_tx,
         });
@@ -129,9 +150,12 @@ impl NetNode {
         let node = Self { inner };
         node.spawn_accept_loop();
         node.spawn_ping_loop();
-
-        info!("NoBorder QUIC node listening on port {}", actual_port);
+        info!("NoBorder QUIC node listening on UDP {}", actual_port);
         Ok((node, actual_port))
+    }
+
+    pub fn self_id(&self) -> PeerId {
+        self.inner.self_id
     }
 
     pub fn pin(&self) -> String {
@@ -152,8 +176,16 @@ impl NetNode {
         self.inner.trusted_peers.read().iter().copied().collect()
     }
 
+    pub fn forget_peer(&self, peer_id: PeerId) {
+        self.inner.trusted_peers.write().remove(&peer_id);
+    }
+
     pub fn connected_peers(&self) -> Vec<PeerId> {
-        self.inner.connections.read().keys().copied().collect()
+        self.inner.links.read().keys().copied().collect()
+    }
+
+    pub fn is_connected(&self, peer_id: PeerId) -> bool {
+        self.inner.links.read().contains_key(&peer_id)
     }
 
     pub fn respond_to_pair(&self, peer_id: PeerId, accept: bool) {
@@ -162,229 +194,305 @@ impl NetNode {
         }
     }
 
+    /// Closes the connection and tells the other side it was intentional.
     pub fn disconnect_peer(&self, peer_id: PeerId) {
-        if let Some(conn) = self.inner.connections.write().remove(&peer_id) {
-            conn.close(0u32.into(), b"user_disconnect");
-            let _ = self
-                .inner
-                .events_tx
-                .send(NetEvent::PeerDisconnected { peer_id });
+        let link = self.inner.links.write().remove(&peer_id);
+        if let Some(link) = link {
+            link.conn.close(0u32.into(), USER_DISCONNECT);
+            let _ = self.inner.events_tx.send(NetEvent::PeerDisconnected {
+                peer_id,
+                user_initiated: true,
+            });
         }
     }
 
+    /// Connects to `addr`, authenticates (trusted / PIN / interactive approval)
+    /// and registers the link. Returns the remote peer id.
     pub async fn connect_and_pair(&self, addr: SocketAddr, pin: Option<String>) -> Result<PeerId> {
-        let connecting = self
-            .inner
-            .endpoint
-            .connect(addr, "localhost")?;
-        let conn = tokio::time::timeout(std::time::Duration::from_secs(5), connecting)
+        let connecting = self.inner.endpoint.connect(addr, "localhost")?;
+        let conn = tokio::time::timeout(CONNECT_TIMEOUT, connecting)
             .await
-            .map_err(|_| anyhow!("Connection to {} timed out (check Firewall for UDP :{})", addr, addr.port()))?
+            .map_err(|_| {
+                anyhow!(
+                    "No answer from {} — is NoBorder running there and allowed through its firewall (UDP {})?",
+                    addr,
+                    addr.port()
+                )
+            })?
             .with_context(|| format!("QUIC connect to {} failed", addr))?;
 
-        let hello = ControlPacket::Hello {
-            peer_id: self.inner.self_id,
-            name: self.inner.self_name.read().clone(),
-            os: self.inner.self_os,
-            displays: self.inner.self_displays.read().clone(),
-            protocol_version: PROTOCOL_VERSION,
-        };
-        send_framed_packet(&conn, &hello).await?;
+        match tokio::time::timeout(HANDSHAKE_TIMEOUT, self.client_handshake(&conn, pin)).await {
+            Ok(Ok(peer_id)) => Ok(peer_id),
+            Ok(Err(e)) => {
+                conn.close(1u32.into(), b"handshake_failed");
+                Err(e)
+            }
+            Err(_) => {
+                conn.close(1u32.into(), b"handshake_timeout");
+                Err(anyhow!("The other machine did not respond in time"))
+            }
+        }
+    }
 
-        // Wait for peer's Hello on first incoming uni stream
+    async fn client_handshake(&self, conn: &Connection, pin: Option<String>) -> Result<PeerId> {
+        let hello = self.hello();
+        send_framed_packet(conn, &hello).await?;
         let mut stream = conn.accept_uni().await?;
-        let peer_hello = read_framed_packet(&mut stream).await?;
-        let (peer_id, peer_name, peer_os, peer_displays) = match peer_hello {
-            ControlPacket::Hello {
-                peer_id,
-                name,
-                os,
-                displays,
-                ..
-            } => (peer_id, name, os, displays),
-            other => return Err(anyhow!("Expected Hello, got {:?}", other)),
-        };
+        let peer = parse_hello(read_framed_packet(&mut stream).await?)?;
+        if peer.peer_id == self.inner.self_id {
+            return Err(anyhow!("That address is this machine"));
+        }
 
-        let hmac = match pin.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            Some(pin_code) => compute_pin_hmac(pin_code, self.inner.self_id, peer_id),
-            None => [0u8; 32], // 1-Click interactive approval or already-trusted
+        let pin_hmac = match pin.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(pin_code) => compute_pin_hmac(pin_code, self.inner.self_id, peer.peer_id),
+            None => [0u8; 32], // trusted reconnect or 1-click approval
         };
+        let self_name = self.inner.self_name.read().clone();
         let pair_req = ControlPacket::PairRequest {
             peer_id: self.inner.self_id,
-            name: self.inner.self_name.read().clone(),
+            name: self_name,
             os: self.inner.self_os,
-            pin_hmac: hmac,
+            pin_hmac,
         };
-        send_framed_packet(&conn, &pair_req).await?;
+        send_framed_packet(conn, &pair_req).await?;
 
         let mut resp_stream = conn.accept_uni().await?;
         match read_framed_packet(&mut resp_stream).await? {
             ControlPacket::PairResponse { accepted: true, .. } => {
-                if self.inner.trusted_peers.write().insert(peer_id) {
-                    let _ = self.inner.events_tx.send(NetEvent::PairSuccess { peer_id });
+                if self.inner.trusted_peers.write().insert(peer.peer_id) {
+                    let _ = self.inner.events_tx.send(NetEvent::PairSuccess {
+                        peer_id: peer.peer_id,
+                    });
                 }
             }
             ControlPacket::PairResponse {
                 accepted: false,
                 reason,
             } => {
-                let msg = reason.unwrap_or_else(|| "Rejected or invalid PIN".into());
+                let msg = reason.unwrap_or_else(|| "Rejected".into());
                 let _ = self.inner.events_tx.send(NetEvent::PairRejected {
-                    peer_id,
+                    peer_id: peer.peer_id,
                     reason: msg.clone(),
                 });
-                return Err(anyhow!("Pairing rejected: {}", msg));
+                return Err(anyhow!("{}", msg));
             }
-            _ => return Err(anyhow!("Unexpected pairing response")),
+            other => return Err(anyhow!("Unexpected pairing response: {:?}", other)),
         }
 
-        self.register_connection(peer_id, peer_name, peer_os, peer_displays, conn);
+        let peer_id = peer.peer_id;
+        self.register_connection(peer, conn.clone());
         Ok(peer_id)
     }
 
-    pub fn send_datagram(&self, peer_id: PeerId, pkt: &DatagramPacket) -> Result<()> {
-        let conns = self.inner.connections.read();
-        let conn = conns
-            .get(&peer_id)
-            .ok_or_else(|| anyhow!("Peer {:?} not connected", peer_id))?;
-        let bytes = encode_datagram(pkt)?;
-        conn.send_datagram(Bytes::from(bytes))?;
+    async fn server_handshake(&self, conn: Connection) -> Result<()> {
+        let hello_pkt = self.hello();
+        send_framed_packet(&conn, &hello_pkt).await?;
+        let mut stream = conn.accept_uni().await?;
+        let hello = read_framed_packet(&mut stream).await?;
+        let version_ok = matches!(&hello, ControlPacket::Hello { protocol_version, .. } if *protocol_version == PROTOCOL_VERSION);
+        let peer = match parse_hello(hello) {
+            Ok(p) => p,
+            Err(e) if !version_ok => {
+                // Old/new client: tell it why before hanging up.
+                let _ = send_framed_packet(
+                    &conn,
+                    &ControlPacket::PairResponse {
+                        accepted: false,
+                        reason: Some(e.to_string()),
+                    },
+                )
+                .await;
+                return Err(e);
+            }
+            Err(e) => return Err(e),
+        };
+
+        let mut pair_stream = conn.accept_uni().await?;
+        let pin_hmac = match read_framed_packet(&mut pair_stream).await? {
+            ControlPacket::PairRequest { pin_hmac, .. } => pin_hmac,
+            other => return Err(anyhow!("Expected PairRequest, got {:?}", other)),
+        };
+
+        let inner = &self.inner;
+        let accepted = if peer.peer_id == inner.self_id {
+            false
+        } else if inner.trusted_peers.read().contains(&peer.peer_id) {
+            true
+        } else if pin_hmac == [0u8; 32] {
+            let (tx, rx) = oneshot::channel();
+            inner.pending_approvals.write().insert(peer.peer_id, tx);
+            let _ = inner.events_tx.send(NetEvent::IncomingPairRequest {
+                peer_id: peer.peer_id,
+                name: peer.name.clone(),
+                os: peer.os,
+                addr: conn.remote_address(),
+            });
+            let decision = tokio::time::timeout(APPROVAL_TIMEOUT, rx)
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .unwrap_or(false);
+            inner.pending_approvals.write().remove(&peer.peer_id);
+            decision
+        } else {
+            pin_hmac == compute_pin_hmac(&inner.local_pin.read(), inner.self_id, peer.peer_id)
+        };
+
+        if !accepted {
+            let _ = send_framed_packet(
+                &conn,
+                &ControlPacket::PairResponse {
+                    accepted: false,
+                    reason: Some("Connection denied (wrong PIN or not approved)".into()),
+                },
+            )
+            .await;
+            return Err(anyhow!("pairing denied"));
+        }
+
+        if inner.trusted_peers.write().insert(peer.peer_id) {
+            let _ = inner.events_tx.send(NetEvent::PairSuccess {
+                peer_id: peer.peer_id,
+            });
+        }
+        send_framed_packet(
+            &conn,
+            &ControlPacket::PairResponse {
+                accepted: true,
+                reason: None,
+            },
+        )
+        .await?;
+        self.register_connection(peer, conn);
         Ok(())
     }
 
-    pub async fn send_control(&self, peer_id: PeerId, pkt: &ControlPacket) -> Result<()> {
+    fn hello(&self) -> ControlPacket {
+        ControlPacket::Hello {
+            peer_id: self.inner.self_id,
+            name: self.inner.self_name.read().clone(),
+            os: self.inner.self_os,
+            displays: self.inner.self_displays.read().clone(),
+            protocol_version: PROTOCOL_VERSION,
+        }
+    }
+
+    /// Low-latency, unreliable lane (pointer motion / scroll).
+    pub fn send_datagram(&self, peer_id: PeerId, pkt: &DatagramPacket) -> Result<()> {
         let conn = {
-            let conns = self.inner.connections.read();
-            conns
+            let links = self.inner.links.read();
+            links
                 .get(&peer_id)
-                .cloned()
+                .map(|l| l.conn.clone())
+                .ok_or_else(|| anyhow!("Peer {:?} not connected", peer_id))?
+        };
+        conn.send_datagram(Bytes::from(encode_datagram(pkt)?))?;
+        Ok(())
+    }
+
+    /// Reliable, strictly ordered input lane (keys, clicks, screen switches).
+    pub fn send_control(&self, peer_id: PeerId, pkt: ControlPacket) -> Result<()> {
+        let links = self.inner.links.read();
+        let link = links
+            .get(&peer_id)
+            .ok_or_else(|| anyhow!("Peer {:?} not connected", peer_id))?;
+        link.ctrl_tx
+            .send(pkt)
+            .map_err(|_| anyhow!("Peer {:?} control lane closed", peer_id))
+    }
+
+    /// Reliable bulk lane (clipboard, files): each message gets its own stream
+    /// so large payloads never delay keystrokes.
+    pub async fn send_bulk(&self, peer_id: PeerId, pkt: &ControlPacket) -> Result<()> {
+        let conn = {
+            let links = self.inner.links.read();
+            links
+                .get(&peer_id)
+                .map(|l| l.conn.clone())
                 .ok_or_else(|| anyhow!("Peer {:?} not connected", peer_id))?
         };
         send_framed_packet(&conn, pkt).await
     }
 
-    pub async fn broadcast_control(&self, pkt: &ControlPacket) {
-        let conns: Vec<Connection> = self.inner.connections.read().values().cloned().collect();
+    pub async fn broadcast_bulk(&self, pkt: &ControlPacket) {
+        let conns: Vec<Connection> = self
+            .inner
+            .links
+            .read()
+            .values()
+            .map(|l| l.conn.clone())
+            .collect();
         for conn in conns {
             if let Err(e) = send_framed_packet(&conn, pkt).await {
-                debug!("Broadcast control error: {}", e);
+                debug!("bulk broadcast error: {}", e);
             }
         }
     }
 
     fn spawn_accept_loop(&self) {
-        let inner = Arc::clone(&self.inner);
         let node = self.clone();
         tokio::spawn(async move {
-            while let Some(incoming) = inner.endpoint.accept().await {
+            while let Some(incoming) = node.inner.endpoint.accept().await {
                 let node_c = node.clone();
-                let inner_c = Arc::clone(&inner);
                 tokio::spawn(async move {
                     let Ok(conn) = incoming.await else {
                         return;
                     };
-
-                    // Send our Hello
-                    let hello = ControlPacket::Hello {
-                        peer_id: inner_c.self_id,
-                        name: inner_c.self_name.read().clone(),
-                        os: inner_c.self_os,
-                        displays: inner_c.self_displays.read().clone(),
-                        protocol_version: PROTOCOL_VERSION,
-                    };
-                    if send_framed_packet(&conn, &hello).await.is_err() {
-                        return;
-                    }
-
-                    // Read peer Hello
-                    let Ok(mut stream) = conn.accept_uni().await else {
-                        return;
-                    };
-                    let Ok(ControlPacket::Hello {
-                        peer_id,
-                        name,
-                        os,
-                        displays,
-                        ..
-                    }) = read_framed_packet(&mut stream).await
-                    else {
-                        return;
-                    };
-
-                    // Read PairRequest and verify trust / PIN / approval
-                    let Ok(mut pair_stream) = conn.accept_uni().await else {
-                        return;
-                    };
-                    let Ok(ControlPacket::PairRequest { pin_hmac, .. }) =
-                        read_framed_packet(&mut pair_stream).await
-                    else {
-                        return;
-                    };
-
-                    let already_trusted = inner_c.trusted_peers.read().contains(&peer_id);
-                    let expected =
-                        compute_pin_hmac(&inner_c.local_pin.read(), inner_c.self_id, peer_id);
-                    let accepted = if already_trusted {
-                        true
-                    } else if pin_hmac == [0u8; 32] {
-                        let (tx, rx) = oneshot::channel();
-                        inner_c.pending_approvals.write().insert(peer_id, tx);
-                        let _ = inner_c.events_tx.send(NetEvent::IncomingPairRequest {
-                            peer_id,
-                            name: name.clone(),
-                            os,
-                            addr: conn.remote_address(),
-                        });
-                        tokio::time::timeout(std::time::Duration::from_secs(30), rx)
-                            .await
-                            .ok()
-                            .and_then(|r| r.ok())
-                            .unwrap_or(false)
-                    } else {
-                        pin_hmac == expected
-                    };
-
-                    if accepted {
-                        if inner_c.trusted_peers.write().insert(peer_id) {
-                            let _ = inner_c.events_tx.send(NetEvent::PairSuccess { peer_id });
+                    let remote = conn.remote_address();
+                    match tokio::time::timeout(HANDSHAKE_TIMEOUT, node_c.server_handshake(conn.clone()))
+                        .await
+                    {
+                        Ok(Ok(())) => {}
+                        Ok(Err(e)) => {
+                            debug!("Inbound handshake from {} failed: {}", remote, e);
+                            conn.close(1u32.into(), b"handshake_failed");
                         }
-                        let _ = send_framed_packet(
-                            &conn,
-                            &ControlPacket::PairResponse {
-                                accepted: true,
-                                reason: None,
-                            },
-                        )
-                        .await;
-                    } else {
-                        inner_c.pending_approvals.write().remove(&peer_id);
-                        let _ = send_framed_packet(
-                            &conn,
-                            &ControlPacket::PairResponse {
-                                accepted: false,
-                                reason: Some("Denied or incorrect PIN".into()),
-                            },
-                        )
-                        .await;
-                        return;
+                        Err(_) => conn.close(1u32.into(), b"handshake_timeout"),
                     }
-
-                    node_c.register_connection(peer_id, name, os, displays, conn);
                 });
             }
         });
     }
 
-    fn register_connection(
-        &self,
-        peer_id: PeerId,
-        name: String,
-        os: OsKind,
-        displays: Vec<DisplayInfo>,
-        conn: Connection,
-    ) {
+    fn register_connection(&self, peer: PeerHello, conn: Connection) {
+        let PeerHello {
+            peer_id,
+            name,
+            os,
+            displays,
+        } = peer;
         let addr = conn.remote_address();
-        self.inner.connections.write().insert(peer_id, conn.clone());
+
+        // Writer task for the ordered input lane.
+        let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<ControlPacket>();
+        let conn_w = conn.clone();
+        tokio::spawn(async move {
+            let Ok(mut send) = conn_w.open_uni().await else {
+                return;
+            };
+            while let Some(pkt) = ctrl_rx.recv().await {
+                let Ok(payload) = encode_control(&pkt) else {
+                    continue;
+                };
+                if send.write_all(&(payload.len() as u32).to_be_bytes()).await.is_err()
+                    || send.write_all(&payload).await.is_err()
+                {
+                    break;
+                }
+            }
+            let _ = send.finish();
+        });
+
+        // Replacing an older link drops its sender, which gracefully ends that
+        // writer. The old connection is left open: the peer may still be using
+        // it, and its readers keep delivering whatever arrives on it.
+        self.inner.links.write().insert(
+            peer_id,
+            PeerLink {
+                conn: conn.clone(),
+                ctrl_tx,
+            },
+        );
 
         let _ = self.inner.events_tx.send(NetEvent::PeerConnected {
             peer_id,
@@ -394,13 +502,13 @@ impl NetNode {
             addr,
         });
 
-        // Datagram reader task (mouse moves & scroll)
-        let events_tx_dg = self.inner.events_tx.clone();
+        // Datagram reader.
+        let events_dg = self.inner.events_tx.clone();
         let conn_dg = conn.clone();
         tokio::spawn(async move {
             while let Ok(bytes) = conn_dg.read_datagram().await {
                 if let Ok(packet) = decode_datagram(&bytes) {
-                    let _ = events_tx_dg.send(NetEvent::Datagram {
+                    let _ = events_dg.send(NetEvent::Datagram {
                         from: peer_id,
                         packet,
                     });
@@ -408,51 +516,34 @@ impl NetNode {
             }
         });
 
-        // Control stream reader task
-        let inner_ctrl = Arc::clone(&self.inner);
+        // Stream acceptor: every incoming uni stream is read frame-by-frame in
+        // order until it ends (the input lane never ends; bulk streams carry one frame).
+        let inner = Arc::clone(&self.inner);
         tokio::spawn(async move {
-            while let Ok(mut stream) = conn.accept_uni().await {
-                match read_framed_packet(&mut stream).await {
-                    Ok(ControlPacket::Ping { ts_micros }) => {
-                        let _ =
-                            send_framed_packet(&conn, &ControlPacket::Pong { ts_micros }).await;
-                    }
-                    Ok(ControlPacket::Pong { ts_micros }) => {
-                        let now = now_micros();
-                        if now >= ts_micros {
-                            let rtt_ms = (now - ts_micros) as f32 / 1000.0;
-                            let _ = inner_ctrl.events_tx.send(NetEvent::LatencyMs {
-                                peer_id,
-                                rtt_ms,
-                            });
-                        }
-                    }
-                    Ok(packet) => {
-                        let _ = inner_ctrl.events_tx.send(NetEvent::Control {
-                            from: peer_id,
-                            packet,
-                        });
-                    }
-                    Err(e) => {
-                        warn!("Control stream decode error from {:?}: {}", peer_id, e);
-                    }
-                }
+            while let Ok(recv) = conn.accept_uni().await {
+                let inner_s = Arc::clone(&inner);
+                tokio::spawn(read_stream_loop(inner_s, peer_id, recv));
             }
 
+            let user_initiated = matches!(
+                conn.close_reason(),
+                Some(ConnectionError::ApplicationClosed(ref c)) if c.reason.as_ref() == USER_DISCONNECT
+            );
             let conn_id = conn.stable_id();
-            let should_emit = {
-                let mut conns = inner_ctrl.connections.write();
-                if conns.get(&peer_id).map(|c| c.stable_id()) == Some(conn_id) {
-                    conns.remove(&peer_id);
+            let was_current = {
+                let mut links = inner.links.write();
+                if links.get(&peer_id).map(|l| l.conn.stable_id()) == Some(conn_id) {
+                    links.remove(&peer_id);
                     true
                 } else {
                     false
                 }
             };
-            if should_emit {
-                let _ = inner_ctrl
-                    .events_tx
-                    .send(NetEvent::PeerDisconnected { peer_id });
+            if was_current {
+                let _ = inner.events_tx.send(NetEvent::PeerDisconnected {
+                    peer_id,
+                    user_initiated,
+                });
             }
         });
     }
@@ -460,34 +551,93 @@ impl NetNode {
     fn spawn_ping_loop(&self) {
         let inner = Arc::clone(&self.inner);
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(2));
+            let mut interval = tokio::time::interval(Duration::from_secs(1));
             loop {
                 interval.tick().await;
-                let conns: Vec<Connection> = inner.connections.read().values().cloned().collect();
                 let ts_micros = now_micros();
-                for conn in conns {
-                    let _ = send_framed_packet(&conn, &ControlPacket::Ping { ts_micros }).await;
+                for link in inner.links.read().values() {
+                    let _ = link.ctrl_tx.send(ControlPacket::Ping { ts_micros });
                 }
             }
         });
     }
 }
 
+async fn read_stream_loop(inner: Arc<NetNodeInner>, peer_id: PeerId, mut recv: RecvStream) {
+    loop {
+        let pkt = match read_framed_packet(&mut recv).await {
+            Ok(p) => p,
+            Err(_) => return, // stream finished or connection gone
+        };
+        match pkt {
+            ControlPacket::Ping { ts_micros } => {
+                if let Some(link) = inner.links.read().get(&peer_id) {
+                    let _ = link.ctrl_tx.send(ControlPacket::Pong { ts_micros });
+                }
+            }
+            ControlPacket::Pong { ts_micros } => {
+                let now = now_micros();
+                if now >= ts_micros {
+                    let _ = inner.events_tx.send(NetEvent::LatencyMs {
+                        peer_id,
+                        rtt_ms: (now - ts_micros) as f32 / 1000.0,
+                    });
+                }
+            }
+            packet => {
+                let _ = inner.events_tx.send(NetEvent::Control {
+                    from: peer_id,
+                    packet,
+                });
+            }
+        }
+    }
+}
+
+fn parse_hello(pkt: ControlPacket) -> Result<PeerHello> {
+    match pkt {
+        ControlPacket::Hello {
+            peer_id,
+            name,
+            os,
+            displays,
+            protocol_version,
+        } => {
+            if protocol_version != PROTOCOL_VERSION {
+                warn!(
+                    "Peer {} speaks protocol v{}, we speak v{}",
+                    name, protocol_version, PROTOCOL_VERSION
+                );
+                return Err(anyhow!(
+                    "Version mismatch with '{}' — update NoBorder on both machines to the same version",
+                    name
+                ));
+            }
+            Ok(PeerHello {
+                peer_id,
+                name,
+                os,
+                displays,
+            })
+        }
+        other => Err(anyhow!("Expected Hello, got {:?}", other)),
+    }
+}
+
 async fn send_framed_packet(conn: &Connection, pkt: &ControlPacket) -> Result<()> {
     let payload = encode_control(pkt)?;
-    let len = (payload.len() as u32).to_be_bytes();
     let mut stream = conn.open_uni().await?;
-    stream.write_all(&len).await?;
+    stream.write_all(&(payload.len() as u32).to_be_bytes()).await?;
     stream.write_all(&payload).await?;
     stream.finish()?;
     Ok(())
 }
 
-async fn read_framed_packet(stream: &mut quinn::RecvStream) -> Result<ControlPacket> {
+async fn read_framed_packet(stream: &mut RecvStream) -> Result<ControlPacket> {
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).await?;
     let len = u32::from_be_bytes(len_buf) as usize;
-    if len > 64 * 1024 * 1024 {
+    if len > MAX_FRAME {
         return Err(anyhow!("Frame too large: {} bytes", len));
     }
     let mut buf = vec![0u8; len];
@@ -500,4 +650,74 @@ fn now_micros() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_micros() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use noborder_core::{KeyCode, Modifiers};
+
+    #[tokio::test]
+    async fn loopback_pin_pair_datagram_control_and_disconnect() {
+        let (tx_a, _rx_a) = mpsc::unbounded_channel();
+        let (tx_b, mut rx_b) = mpsc::unbounded_channel();
+
+        let id_a = PeerId::new();
+        let id_b = PeerId::new();
+
+        let (node_a, _port_a) = NetNode::start(id_a, "MachineA".into(), vec![], 0, HashSet::new(), tx_a)
+            .await
+            .unwrap();
+        let (node_b, port_b) = NetNode::start(id_b, "MachineB".into(), vec![], 0, HashSet::new(), tx_b)
+            .await
+            .unwrap();
+
+        let pin_b = node_b.pin();
+        let addr_b: SocketAddr = format!("127.0.0.1:{}", port_b).parse().unwrap();
+        let connected_id = node_a.connect_and_pair(addr_b, Some(pin_b)).await.unwrap();
+        assert_eq!(connected_id, id_b);
+        assert!(node_a.is_connected(id_b));
+
+        // Send datagram MouseMoveAbs
+        node_a
+            .send_datagram(id_b, &DatagramPacket::MouseMoveAbs { seq: 1, x: 420.0, y: 310.0 })
+            .unwrap();
+
+        // Send ordered ControlPacket KeyEvent
+        node_a
+            .send_control(
+                id_b,
+                ControlPacket::KeyEvent {
+                    key: KeyCode::KeyA,
+                    pressed: true,
+                    modifiers: Modifiers::default(),
+                    source_os: OsKind::Windows,
+                },
+            )
+            .unwrap();
+
+        let mut got_connect = false;
+        let mut got_dg = false;
+        let mut got_key = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline && !(got_connect && got_dg && got_key) {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_millis(500), rx_b.recv()).await {
+                match ev {
+                    NetEvent::PeerConnected { peer_id, .. } if peer_id == id_a => got_connect = true,
+                    NetEvent::Datagram { packet: DatagramPacket::MouseMoveAbs { x, y, .. }, .. } => {
+                        assert_eq!((x, y), (420.0, 310.0));
+                        got_dg = true;
+                    }
+                    NetEvent::Control { packet: ControlPacket::KeyEvent { key: KeyCode::KeyA, pressed: true, .. }, .. } => {
+                        got_key = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(got_connect && got_dg && got_key);
+
+        node_a.disconnect_peer(id_b);
+        assert!(!node_a.is_connected(id_b));
+    }
 }
