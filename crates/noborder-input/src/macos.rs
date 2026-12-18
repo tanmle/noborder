@@ -31,26 +31,29 @@ extern "C" {
 
 #[link(name = "CoreGraphics", kind = "framework")]
 extern "C" {
+    fn CGPreflightPostEventAccess() -> bool;
+    fn CGRequestPostEventAccess() -> bool;
     fn CGRequestListenEventAccess() -> bool;
 }
 
 pub fn has_input_permissions() -> bool {
-    unsafe { AXIsProcessTrusted() }
+    unsafe { AXIsProcessTrusted() || CGPreflightPostEventAccess() }
 }
 
 /// Triggers the native macOS Accessibility & Input Monitoring permission prompts
 /// so NoBorder appears in System Settings → Privacy & Security.
 pub fn request_input_permissions() -> bool {
     unsafe {
-        if AXIsProcessTrusted() {
+        if AXIsProcessTrusted() && CGPreflightPostEventAccess() {
             return true;
         }
         let key = CFString::new("AXTrustedCheckOptionPrompt");
         let val = CFBoolean::true_value();
         let opts = CFDictionary::from_CFType_pairs(&[(key.as_CFType(), val.as_CFType())]);
         let ax = AXIsProcessTrustedWithOptions(opts.as_concrete_TypeRef());
+        let post = CGRequestPostEventAccess();
         let _ = CGRequestListenEventAccess();
-        ax
+        ax || post
     }
 }
 
@@ -226,7 +229,7 @@ pub fn inject_mouse_move_abs(x: f32, y: f32) {
     *LAST_INJECTED_POS.lock() = (x as f64, y as f64);
     let pt = CGPoint::new(x as f64, y as f64);
     let _ = CGDisplay::warp_mouse_cursor_position(pt);
-    let Ok(src) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+    let Ok(src) = CGEventSource::new(CGEventSourceStateID::CombinedSessionState) else {
         return;
     };
     if let Ok(ev) = CGEvent::new_mouse_event(
@@ -241,7 +244,7 @@ pub fn inject_mouse_move_abs(x: f32, y: f32) {
 }
 
 pub fn inject_mouse_button(button: MouseBtn, pressed: bool) {
-    let Ok(src) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+    let Ok(src) = CGEventSource::new(CGEventSourceStateID::CombinedSessionState) else {
         return;
     };
     let (x, y) = *LAST_INJECTED_POS.lock();
@@ -262,7 +265,7 @@ pub fn inject_mouse_button(button: MouseBtn, pressed: bool) {
 }
 
 pub fn inject_mouse_scroll(dx: f32, dy: f32, _is_pixel: bool) {
-    let Ok(src) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+    let Ok(src) = CGEventSource::new(CGEventSourceStateID::CombinedSessionState) else {
         return;
     };
     if let Ok(ev) = CGEvent::new_scroll_event(
@@ -282,7 +285,7 @@ pub fn inject_key(key: KeyCode, pressed: bool, modifiers: Modifiers) {
     let Some(mac_code) = keycode_to_mac(key) else {
         return;
     };
-    let Ok(src) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
+    let Ok(src) = CGEventSource::new(CGEventSourceStateID::CombinedSessionState) else {
         return;
     };
     if let Ok(ev) = CGEvent::new_keyboard_event(src, mac_code, pressed) {
