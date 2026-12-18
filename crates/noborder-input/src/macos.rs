@@ -15,10 +15,13 @@ use core_graphics::event::{
 };
 use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use noborder_core::{DisplayInfo, KeyCode, Modifiers, MouseBtn};
+use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use tracing::{error, info};
 
 use crate::{LocalInputEvent, NOBORDER_EVENT_TAG};
+
+static LAST_INJECTED_POS: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
 
 #[link(name = "ApplicationServices", kind = "framework")]
 extern "C" {
@@ -215,16 +218,12 @@ pub fn start_capture(
 }
 
 pub fn inject_mouse_move_delta(dx: f32, dy: f32) {
-    let Ok(src) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
-        return;
-    };
-    if let Ok(ev) = CGEvent::new(src) {
-        let cur = ev.location();
-        inject_mouse_move_abs(cur.x as f32 + dx, cur.y as f32 + dy);
-    }
+    let (x, y) = *LAST_INJECTED_POS.lock();
+    inject_mouse_move_abs(x as f32 + dx, y as f32 + dy);
 }
 
 pub fn inject_mouse_move_abs(x: f32, y: f32) {
+    *LAST_INJECTED_POS.lock() = (x as f64, y as f64);
     let pt = CGPoint::new(x as f64, y as f64);
     let _ = CGDisplay::warp_mouse_cursor_position(pt);
     let Ok(src) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
@@ -245,9 +244,8 @@ pub fn inject_mouse_button(button: MouseBtn, pressed: bool) {
     let Ok(src) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
         return;
     };
-    let cur = CGEvent::new(src.clone())
-        .map(|e| e.location())
-        .unwrap_or(CGPoint::new(0.0, 0.0));
+    let (x, y) = *LAST_INJECTED_POS.lock();
+    let cur = CGPoint::new(x, y);
     let (etype, cg_btn) = match (button, pressed) {
         (MouseBtn::Left, true) => (CGEventType::LeftMouseDown, core_graphics::event::CGMouseButton::Left),
         (MouseBtn::Left, false) => (CGEventType::LeftMouseUp, core_graphics::event::CGMouseButton::Left),
@@ -257,6 +255,7 @@ pub fn inject_mouse_button(button: MouseBtn, pressed: bool) {
         (_, false) => (CGEventType::OtherMouseUp, core_graphics::event::CGMouseButton::Center),
     };
     if let Ok(ev) = CGEvent::new_mouse_event(src, etype, cur, cg_btn) {
+        ev.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, 1);
         ev.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, NOBORDER_EVENT_TAG as i64);
         ev.post(CGEventTapLocation::HID);
     }
