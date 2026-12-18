@@ -14,7 +14,7 @@ use noborder_core::{
 use noborder_input::{
     get_displays, has_input_permissions, inject_key, inject_mouse_button, inject_mouse_move_abs,
     inject_mouse_scroll, park_cursor_center, release_all_modifiers, set_cursor_hidden,
-    start_capture, LocalInputEvent,
+    start_capture, stop_capture, LocalInputEvent,
 };
 use noborder_net::{
     get_primary_lan_ip, DiscoveredPeer, MdnsDiscovery, NetEvent, NetNode, DEFAULT_PORT,
@@ -33,6 +33,8 @@ pub struct AppSettings {
     pub sync_clipboard: bool,
     pub corner_deadzone_px: f32,
     pub lock_to_current_screen: bool,
+    #[serde(default)]
+    pub receive_only: bool,
 }
 
 impl Default for AppSettings {
@@ -46,6 +48,7 @@ impl Default for AppSettings {
             sync_clipboard: true,
             corner_deadzone_px: 24.0,
             lock_to_current_screen: false,
+            receive_only: cfg!(target_os = "macos"),
         }
     }
 }
@@ -106,6 +109,8 @@ pub struct Coordinator {
     manually_disconnected: Arc<RwLock<HashSet<PeerId>>>,
     swallow_local: Arc<AtomicBool>,
     remote_controlled: Arc<AtomicBool>,
+    input_tx: mpsc::UnboundedSender<LocalInputEvent>,
+    capture_running: AtomicBool,
     buttons_mask: AtomicU32,
     seq: AtomicU32,
     epoch: Instant,
@@ -184,8 +189,13 @@ impl Coordinator {
 
         let swallow_local = Arc::new(AtomicBool::new(false));
         let (input_tx, mut input_rx) = mpsc::unbounded_channel::<LocalInputEvent>();
-        if let Err(e) = start_capture(Arc::clone(&swallow_local), input_tx) {
-            warn!("Input capture failed to start: {}", e);
+        let mut capture_running = false;
+        if !settings.receive_only {
+            if let Err(e) = start_capture(Arc::clone(&swallow_local), input_tx.clone()) {
+                warn!("Input capture failed to start: {}", e);
+            } else {
+                capture_running = true;
+            }
         }
 
         let (cb_tx, mut cb_rx) = mpsc::unbounded_channel::<ClipboardEvent>();
@@ -206,6 +216,8 @@ impl Coordinator {
             manually_disconnected: Arc::new(RwLock::new(HashSet::new())),
             swallow_local,
             remote_controlled: Arc::new(AtomicBool::new(false)),
+            input_tx,
+            capture_running: AtomicBool::new(capture_running),
             buttons_mask: AtomicU32::new(0),
             seq: AtomicU32::new(1),
             epoch: Instant::now(),
@@ -366,7 +378,22 @@ impl Coordinator {
 
     pub fn update_settings(&self, new_settings: AppSettings) {
         self.layout.write().corner_deadzone_px = new_settings.corner_deadzone_px;
+        let receive_only = new_settings.receive_only;
         *self.settings.write() = new_settings;
+
+        if receive_only {
+            if self.capture_running.swap(false, Ordering::SeqCst) {
+                if self.router.read().is_remote() {
+                    self.return_home(None);
+                }
+                stop_capture();
+            }
+        } else if !self.capture_running.swap(true, Ordering::SeqCst) {
+            if let Err(e) = start_capture(Arc::clone(&self.swallow_local), self.input_tx.clone()) {
+                warn!("Failed to start input capture: {}", e);
+                self.capture_running.store(false, Ordering::SeqCst);
+            }
+        }
     }
 
     pub fn regenerate_pin(&self) -> String {

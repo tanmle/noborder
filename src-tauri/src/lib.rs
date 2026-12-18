@@ -185,10 +185,21 @@ pub fn run() {
         ])
         .build(tauri::generate_context!())
         .expect("error while building NoBorder")
-        .run(|_app, event| {
-            if let tauri::RunEvent::Exit = event {
+        .run(|app, event| match event {
+            tauri::RunEvent::WindowEvent {
+                label,
+                event: tauri::WindowEvent::CloseRequested { api, .. },
+                ..
+            } if label == "main" => {
+                api.prevent_close();
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            }
+            tauri::RunEvent::Exit => {
                 noborder_input::stop_capture();
                 noborder_input::release_all_modifiers();
             }
+            _ => {}
         });
 }
