@@ -162,12 +162,24 @@ impl NetNode {
         }
     }
 
+    pub fn disconnect_peer(&self, peer_id: PeerId) {
+        if let Some(conn) = self.inner.connections.write().remove(&peer_id) {
+            conn.close(0u32.into(), b"user_disconnect");
+            let _ = self
+                .inner
+                .events_tx
+                .send(NetEvent::PeerDisconnected { peer_id });
+        }
+    }
+
     pub async fn connect_and_pair(&self, addr: SocketAddr, pin: Option<String>) -> Result<PeerId> {
-        let conn = self
+        let connecting = self
             .inner
             .endpoint
-            .connect(addr, "localhost")?
+            .connect(addr, "localhost")?;
+        let conn = tokio::time::timeout(std::time::Duration::from_secs(5), connecting)
             .await
+            .map_err(|_| anyhow!("Connection to {} timed out (check Firewall for UDP :{})", addr, addr.port()))?
             .with_context(|| format!("QUIC connect to {} failed", addr))?;
 
         let hello = ControlPacket::Hello {

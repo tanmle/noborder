@@ -123,6 +123,18 @@ impl MdnsDiscovery {
                 let bcast = SocketAddr::new(IpAddr::V4(Ipv4Addr::BROADCAST), BEACON_PORT);
                 while !stop_tx.load(Ordering::Relaxed) {
                     let _ = sock.send_to(&payload, bcast);
+                    if let Ok(ifaces) = if_addrs::get_if_addrs() {
+                        for iface in ifaces {
+                            if let if_addrs::IfAddr::V4(v4) = iface.addr {
+                                if !v4.ip.is_loopback() {
+                                    if let Some(sub_bcast) = v4.broadcast {
+                                        let target = SocketAddr::new(IpAddr::V4(sub_bcast), BEACON_PORT);
+                                        let _ = sock.send_to(&payload, target);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     std::thread::sleep(Duration::from_millis(1500));
                 }
             })

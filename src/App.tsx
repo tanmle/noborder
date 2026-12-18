@@ -64,8 +64,14 @@ interface UpdateInfo {
   has_update: boolean;
   release_url: string;
   asset_url: string | null;
+  asset_name: string | null;
   release_notes: string | null;
   message: string;
+}
+
+interface UpdateProgress {
+  stage: string;
+  percent: number;
 }
 
 interface PendingPair {
@@ -102,6 +108,8 @@ export default function App() {
   const [pairPin, setPairPin] = useState("");
   const [pairStatus, setPairStatus] = useState<string | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
+  const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateInfo | null>(null);
   const [updateError, setUpdateError] = useState<string | null>(null);
   const [dragging, setDragging] = useState<{
@@ -116,11 +124,18 @@ export default function App() {
 
   useEffect(() => {
     invoke<DashboardState>("get_dashboard_state").then(setState).catch(console.error);
-    const unlisten = listen<DashboardState>("noborder://state", (e) => {
+    const unlistenState = listen<DashboardState>("noborder://state", (e) => {
       setState(e.payload);
     });
+    const unlistenProg = listen<UpdateProgress>(
+      "noborder://update-progress",
+      (e) => {
+        setUpdateProgress(e.payload);
+      }
+    );
     return () => {
-      unlisten.then((fn) => fn());
+      unlistenState.then((fn) => fn());
+      unlistenProg.then((fn) => fn());
     };
   }, []);
 
@@ -181,10 +196,24 @@ export default function App() {
     }
   }
 
-  async function handleOpenUpdate() {
-    if (!updateInfo) return;
-    const url = updateInfo.asset_url ?? updateInfo.release_url;
-    await invoke("open_update_url", { url });
+  async function handleDisconnect(peerId: string) {
+    const updated = await invoke<DashboardState>("disconnect_peer", { peerId });
+    setState(updated);
+  }
+
+  async function handleInstallUpdate() {
+    if (!updateInfo?.asset_url || !updateInfo?.asset_name) return;
+    setInstallingUpdate(true);
+    setUpdateError(null);
+    try {
+      await invoke("install_update", {
+        assetUrl: updateInfo.asset_url,
+        assetName: updateInfo.asset_name,
+      });
+    } catch (err) {
+      setUpdateError(String(err));
+      setInstallingUpdate(false);
+    }
   }
 
   function onPointerDownNode(e: React.PointerEvent, node: PeerLayoutNode) {
@@ -376,6 +405,14 @@ export default function App() {
                     {p.rtt_ms != null ? ` · ${p.rtt_ms.toFixed(1)} ms` : ""}
                   </span>
                 </div>
+                {p.connected && (
+                  <button
+                    className="btn"
+                    onClick={() => handleDisconnect(p.peer_id)}
+                  >
+                    Disconnect
+                  </button>
+                )}
               </div>
             ))
           )}
@@ -421,7 +458,7 @@ export default function App() {
         <div className="card">
           <div className="card-title">
             <span>Updates</span>
-            <span className="peer-sub">v0.1.1</span>
+            <span className="peer-sub">v0.1.2</span>
           </div>
           <button
             className="btn"
@@ -435,15 +472,39 @@ export default function App() {
           {updateInfo && (
             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
               <div className="peer-sub">{updateInfo.message}</div>
-              {updateInfo.has_update && (
+              {updateInfo.has_update && updateInfo.asset_url && (
                 <button
                   className="btn btn-primary"
-                  onClick={handleOpenUpdate}
+                  onClick={handleInstallUpdate}
+                  disabled={installingUpdate}
                   style={{ justifyContent: "center" }}
                 >
                   <Download size={13} />
-                  <span>Download v{updateInfo.latest_version}</span>
+                  <span>
+                    {installingUpdate
+                      ? updateProgress?.stage ?? "Updating..."
+                      : `Update & Relaunch v${updateInfo.latest_version}`}
+                  </span>
                 </button>
+              )}
+              {updateProgress && (
+                <div
+                  style={{
+                    height: 4,
+                    background: "#1e293b",
+                    borderRadius: 99,
+                    overflow: "hidden",
+                  }}
+                >
+                  <div
+                    style={{
+                      width: `${updateProgress.percent}%`,
+                      height: "100%",
+                      background: "var(--accent)",
+                      transition: "width 0.15s ease",
+                    }}
+                  />
+                </div>
               )}
             </div>
           )}

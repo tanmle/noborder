@@ -38,6 +38,16 @@ async fn pair_peer(
 }
 
 #[tauri::command]
+fn disconnect_peer(
+    state: State<'_, AppState>,
+    peer_id: String,
+) -> Result<DashboardStateDto, String> {
+    let uuid = Uuid::parse_str(&peer_id).map_err(|e| e.to_string())?;
+    state.coord.disconnect_peer(PeerId(uuid));
+    Ok(state.coord.snapshot())
+}
+
+#[tauri::command]
 fn respond_to_pair(
     state: State<'_, AppState>,
     peer_id: String,
@@ -96,8 +106,12 @@ async fn check_for_updates() -> Result<updater::UpdateInfo, String> {
 }
 
 #[tauri::command]
-fn open_update_url(url: String) -> Result<(), String> {
-    updater::open_url_in_browser(&url)
+async fn install_update(
+    app: tauri::AppHandle,
+    asset_url: String,
+    asset_name: String,
+) -> Result<(), String> {
+    updater::download_and_install_update(app, asset_url, asset_name).await
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -138,13 +152,14 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_dashboard_state,
             pair_peer,
+            disconnect_peer,
             respond_to_pair,
             move_layout_node,
             update_settings,
             regenerate_pin,
             send_file_to_peer,
             check_for_updates,
-            open_update_url,
+            install_update,
         ])
         .run(tauri::generate_context!())
         .expect("error while running NoBorder");

@@ -103,6 +103,8 @@ pub struct Coordinator {
     pending_pairs: Arc<RwLock<Vec<PendingPairDto>>>,
     active_peer: Arc<RwLock<PeerId>>,
     remote_cursor: Arc<RwLock<(f32, f32)>>,
+    last_switch: Arc<RwLock<std::time::Instant>>,
+    manually_disconnected: Arc<RwLock<HashSet<PeerId>>>,
     swallow_local: Arc<AtomicBool>,
     seq: AtomicU32,
     port: u16,
@@ -200,6 +202,8 @@ impl Coordinator {
             pending_pairs: Arc::new(RwLock::new(Vec::new())),
             active_peer: Arc::new(RwLock::new(self_id)),
             remote_cursor: Arc::new(RwLock::new((0.0, 0.0))),
+            last_switch: Arc::new(RwLock::new(std::time::Instant::now() - std::time::Duration::from_secs(5))),
+            manually_disconnected: Arc::new(RwLock::new(HashSet::new())),
             swallow_local,
             seq: AtomicU32::new(1),
             port,
@@ -216,7 +220,10 @@ impl Coordinator {
                     let trusted = c.net.trusted_peers();
                     let connected = c.net.connected_peers();
                     for d in &list {
-                        if trusted.contains(&d.peer_id) && !connected.contains(&d.peer_id) {
+                        if trusted.contains(&d.peer_id)
+                            && !connected.contains(&d.peer_id)
+                            && !c.manually_disconnected.read().contains(&d.peer_id)
+                        {
                             let net_c = c.net.clone();
                             let addr = SocketAddr::new(d.addr, d.port);
                             tokio::spawn(async move {
@@ -303,7 +310,18 @@ impl Coordinator {
 
     pub async fn pair_with_peer(&self, addr: SocketAddr, pin: Option<String>) -> Result<String> {
         let peer_id = self.net.connect_and_pair(addr, pin).await?;
+        self.manually_disconnected.write().remove(&peer_id);
         Ok(peer_id.0.to_string())
+    }
+
+    pub fn disconnect_peer(&self, peer_id: PeerId) {
+        self.manually_disconnected.write().insert(peer_id);
+        if *self.active_peer.read() == peer_id {
+            *self.active_peer.write() = self.self_id;
+            self.swallow_local.store(false, Ordering::Relaxed);
+            release_all_modifiers();
+        }
+        self.net.disconnect_peer(peer_id);
     }
 
     pub fn respond_to_pair(&self, peer_id: PeerId, accept: bool) {
@@ -345,6 +363,7 @@ impl Coordinator {
     }
 
     fn switch_back_to_self(&self, from_peer: PeerId, lx: Option<f32>, ly: Option<f32>, app: &AppHandle) {
+        *self.last_switch.write() = std::time::Instant::now();
         *self.active_peer.write() = self.self_id;
         self.swallow_local.store(false, Ordering::Relaxed);
         release_all_modifiers();
@@ -363,7 +382,7 @@ impl Coordinator {
         let locked = self.settings.read().lock_to_current_screen;
 
         if active == self.self_id {
-            if locked {
+            if locked || self.last_switch.read().elapsed().as_millis() < 250 {
                 return;
             }
             if let LocalInputEvent::MouseMove { x, y, dx, dy } = ev {
@@ -374,6 +393,7 @@ impl Coordinator {
                     }
                     drop(layout);
 
+                    *self.last_switch.write() = std::time::Instant::now();
                     *self.active_peer.write() = t.target_peer;
                     self.swallow_local.store(true, Ordering::Relaxed);
                     let net = self.net.clone();
@@ -406,18 +426,20 @@ impl Coordinator {
                 let (rx, ry) = *self.remote_cursor.read();
                 let layout = self.layout.read();
 
-                // Check if remote cursor crossed back into our screen (or another peer)
-                if let Some(t) = layout.check_edge_crossing(active, rx, ry, dx, dy) {
-                    if t.target_peer == self.self_id {
-                        let landing = layout.landing_coords(self.self_id, t.entry_edge, t.pos_norm);
-                        drop(layout);
-                        self.switch_back_to_self(
-                            active,
-                            landing.map(|p| p.0),
-                            landing.map(|p| p.1),
-                            app,
-                        );
-                        return;
+                // Check if remote cursor crossed back into our screen (0 deadzone so corners never trap the cursor!)
+                if self.last_switch.read().elapsed().as_millis() >= 250 {
+                    if let Some(t) = layout.check_edge_crossing_with_deadzone(active, rx, ry, dx, dy, 0.0) {
+                        if t.target_peer == self.self_id {
+                            let landing = layout.landing_coords(self.self_id, t.entry_edge, t.pos_norm);
+                            drop(layout);
+                            self.switch_back_to_self(
+                                active,
+                                landing.map(|p| p.0),
+                                landing.map(|p| p.1),
+                                app,
+                            );
+                            return;
+                        }
                     }
                 }
 

@@ -91,6 +91,18 @@ impl VirtualLayout {
         dx: f32,
         dy: f32,
     ) -> Option<EdgeTransition> {
+        self.check_edge_crossing_with_deadzone(current_peer, local_x, local_y, dx, dy, self.corner_deadzone_px)
+    }
+
+    pub fn check_edge_crossing_with_deadzone(
+        &self,
+        current_peer: PeerId,
+        local_x: f32,
+        local_y: f32,
+        dx: f32,
+        dy: f32,
+        deadzone_px: f32,
+    ) -> Option<EdgeTransition> {
         let current = self.nodes.iter().find(|n| n.peer_id == current_peer)?;
         let (min_x, min_y, max_x, max_y) = current.bounds();
 
@@ -113,15 +125,17 @@ impl VirtualLayout {
         }?;
 
         // Corner dead-zone guard
-        match edge {
-            ScreenEdge::Left | ScreenEdge::Right => {
-                if cy < min_y + self.corner_deadzone_px || cy > max_y - self.corner_deadzone_px {
-                    return None;
+        if deadzone_px > 0.0 {
+            match edge {
+                ScreenEdge::Left | ScreenEdge::Right => {
+                    if cy < min_y + deadzone_px || cy > max_y - deadzone_px {
+                        return None;
+                    }
                 }
-            }
-            ScreenEdge::Top | ScreenEdge::Bottom => {
-                if cx < min_x + self.corner_deadzone_px || cx > max_x - self.corner_deadzone_px {
-                    return None;
+                ScreenEdge::Top | ScreenEdge::Bottom => {
+                    if cx < min_x + deadzone_px || cx > max_x - deadzone_px {
+                        return None;
+                    }
                 }
             }
         }
@@ -184,13 +198,14 @@ impl VirtualLayout {
     pub fn landing_coords(&self, target_peer: PeerId, entry_edge: ScreenEdge, pos_norm: f32) -> Option<(f32, f32)> {
         let target = self.nodes.iter().find(|n| n.peer_id == target_peer)?;
         let (min_x, min_y, max_x, max_y) = target.bounds();
-        let norm = pos_norm.clamp(0.0, 1.0);
+        let norm = pos_norm.clamp(0.05, 0.95);
+        let inset = 20.0;
 
         let (canvas_x, canvas_y) = match entry_edge {
-            ScreenEdge::Left => (min_x + 4.0, min_y + norm * (max_y - min_y)),
-            ScreenEdge::Right => (max_x - 4.0, min_y + norm * (max_y - min_y)),
-            ScreenEdge::Top => (min_x + norm * (max_x - min_x), min_y + 4.0),
-            ScreenEdge::Bottom => (min_x + norm * (max_x - min_x), max_y - 4.0),
+            ScreenEdge::Left => (min_x + inset, min_y + norm * (max_y - min_y)),
+            ScreenEdge::Right => (max_x - inset, min_y + norm * (max_y - min_y)),
+            ScreenEdge::Top => (min_x + norm * (max_x - min_x), min_y + inset),
+            ScreenEdge::Bottom => (min_x + norm * (max_x - min_x), max_y - inset),
         };
 
         Some((canvas_x - target.offset_x, canvas_y - target.offset_y))
