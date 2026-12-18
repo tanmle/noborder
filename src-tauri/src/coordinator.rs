@@ -106,6 +106,7 @@ pub struct Coordinator {
     last_switch: Arc<RwLock<std::time::Instant>>,
     manually_disconnected: Arc<RwLock<HashSet<PeerId>>>,
     swallow_local: Arc<AtomicBool>,
+    remote_controlled: Arc<AtomicBool>,
     seq: AtomicU32,
     port: u16,
     state_path: PathBuf,
@@ -205,6 +206,7 @@ impl Coordinator {
             last_switch: Arc::new(RwLock::new(std::time::Instant::now() - std::time::Duration::from_secs(5))),
             manually_disconnected: Arc::new(RwLock::new(HashSet::new())),
             swallow_local,
+            remote_controlled: Arc::new(AtomicBool::new(false)),
             seq: AtomicU32::new(1),
             port,
             state_path,
@@ -382,7 +384,7 @@ impl Coordinator {
         let locked = self.settings.read().lock_to_current_screen;
 
         if active == self.self_id {
-            if locked || self.last_switch.read().elapsed().as_millis() < 250 {
+            if locked || self.remote_controlled.load(Ordering::Relaxed) || self.last_switch.read().elapsed().as_millis() < 250 {
                 return;
             }
             if let LocalInputEvent::MouseMove { x, y, dx, dy } = ev {
@@ -561,9 +563,9 @@ impl Coordinator {
                     self.swallow_local.store(false, Ordering::Relaxed);
                     release_all_modifiers();
                 }
-                if let Some(st) = self.peer_statuses.write().get_mut(&peer_id) {
-                    st.connected = false;
-                }
+                self.remote_controlled.store(false, Ordering::Relaxed);
+                self.layout.write().remove_node(peer_id);
+                self.peer_statuses.write().remove(&peer_id);
                 let _ = app.emit("noborder://state", self.snapshot());
             }
             NetEvent::LatencyMs { peer_id, rtt_ms } => {
@@ -582,6 +584,7 @@ impl Coordinator {
             },
             NetEvent::Control { packet, .. } => match packet {
                 ControlPacket::EnterScreen { edge, pos_norm, .. } => {
+                    self.remote_controlled.store(true, Ordering::Relaxed);
                     if let Some((lx, ly)) =
                         self.layout.read().landing_coords(self.self_id, edge, pos_norm)
                     {
@@ -589,6 +592,7 @@ impl Coordinator {
                     }
                 }
                 ControlPacket::LeaveScreen => {
+                    self.remote_controlled.store(false, Ordering::Relaxed);
                     *self.active_peer.write() = self.self_id;
                     self.swallow_local.store(false, Ordering::Relaxed);
                     release_all_modifiers();

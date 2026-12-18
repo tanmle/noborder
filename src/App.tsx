@@ -347,22 +347,39 @@ export default function App() {
             </div>
           ) : (
             <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
-              {state.discovered.map((d) => (
-                <div key={d.peer_id} className="peer-row">
-                  <div className="peer-meta">
-                    <span className="peer-name">{d.name}</span>
-                    <span className="peer-sub">
-                      {d.os} · {d.addr}:{d.port}
-                    </span>
+              {state.discovered.map((d) => {
+                const isConnected = state.peers.some(
+                  (p) => p.peer_id === d.peer_id && p.connected
+                );
+                return (
+                  <div key={d.peer_id} className="peer-row">
+                    <div className="peer-meta">
+                      <span className="peer-name">{d.name}</span>
+                      <span className="peer-sub">
+                        {d.os} · {d.addr}:{d.port}
+                      </span>
+                    </div>
+                    {isConnected ? (
+                      <span
+                        className="badge"
+                        style={{
+                          background: "rgba(52, 211, 153, 0.14)",
+                          color: "var(--ok)",
+                        }}
+                      >
+                        Connected
+                      </span>
+                    ) : (
+                      <button
+                        className="btn btn-primary"
+                        onClick={() => handlePair(`${d.addr}:${d.port}`)}
+                      >
+                        Connect
+                      </button>
+                    )}
                   </div>
-                  <button
-                    className="btn btn-primary"
-                    onClick={() => handlePair(`${d.addr}:${d.port}`)}
-                  >
-                    Connect
-                  </button>
-                </div>
-              ))}
+                );
+              })}
             </div>
           )}
           <div style={{ display: "flex", gap: 6 }}>
@@ -458,7 +475,7 @@ export default function App() {
         <div className="card">
           <div className="card-title">
             <span>Updates</span>
-            <span className="peer-sub">v0.1.2</span>
+            <span className="peer-sub">v0.1.3</span>
           </div>
           <button
             className="btn"

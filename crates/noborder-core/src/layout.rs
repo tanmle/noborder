@@ -81,6 +81,10 @@ impl VirtualLayout {
         }
     }
 
+    pub fn remove_node(&mut self, peer_id: PeerId) {
+        self.nodes.retain(|n| n.peer_id != peer_id);
+    }
+
     /// Checks whether a cursor at `(local_x, local_y)` moving by `(dx, dy)` on `current_peer`
     /// crosses an edge into another peer's screen.
     pub fn check_edge_crossing(
