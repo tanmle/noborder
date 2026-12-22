@@ -24,7 +24,6 @@ struct HookState {
     swallow: Arc<AtomicBool>,
     tx: mpsc::UnboundedSender<LocalInputEvent>,
     last_pos: Mutex<Option<(i32, i32)>>,
-    modifiers: Mutex<Modifiers>,
 }
 
 static HOOK_STATE: OnceLock<HookState> = OnceLock::new();
@@ -131,7 +130,6 @@ pub fn start_capture(
         swallow: swallow_events,
         tx,
         last_pos: Mutex::new(None),
-        modifiers: Mutex::new(Modifiers::default()),
     });
 
     std::thread::Builder::new()
@@ -296,16 +294,22 @@ unsafe extern "system" fn kbd_hook_proc(code: i32, wparam: WPARAM, lparam: LPARA
             let pressed = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
             let key = vk_to_keycode(kb.vkCode);
 
-            let mut mods = state.modifiers.lock();
+            let mut current_mods = Modifiers {
+                shift: (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0,
+                ctrl: (GetAsyncKeyState(VK_CONTROL as i32) as u16 & 0x8000) != 0,
+                alt: (GetAsyncKeyState(VK_MENU as i32) as u16 & 0x8000) != 0,
+                meta: ((GetAsyncKeyState(VK_LWIN as i32) | GetAsyncKeyState(VK_RWIN as i32))
+                    as u16
+                    & 0x8000)
+                    != 0,
+            };
             match key {
-                KeyCode::ShiftLeft | KeyCode::ShiftRight => mods.shift = pressed,
-                KeyCode::ControlLeft | KeyCode::ControlRight => mods.ctrl = pressed,
-                KeyCode::AltLeft | KeyCode::AltRight => mods.alt = pressed,
-                KeyCode::MetaLeft | KeyCode::MetaRight => mods.meta = pressed,
+                KeyCode::ShiftLeft | KeyCode::ShiftRight => current_mods.shift = pressed,
+                KeyCode::ControlLeft | KeyCode::ControlRight => current_mods.ctrl = pressed,
+                KeyCode::AltLeft | KeyCode::AltRight => current_mods.alt = pressed,
+                KeyCode::MetaLeft | KeyCode::MetaRight => current_mods.meta = pressed,
                 _ => {}
             }
-            let current_mods = *mods;
-            drop(mods);
 
             let _ = state.tx.send(LocalInputEvent::Key {
                 key,

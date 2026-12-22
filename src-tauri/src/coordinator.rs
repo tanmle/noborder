@@ -596,6 +596,7 @@ impl Coordinator {
                     RouteAction::Enter { peer, x, y } => {
                         self.swallow_local.store(true, Ordering::Relaxed);
                         set_cursor_hidden(true);
+                        release_all_modifiers();
                         park_cursor_center();
                         let _ = self.net.send_control(
                             peer,
@@ -821,6 +822,7 @@ impl Coordinator {
             NetEvent::Control { from, packet } => match packet {
                 ControlPacket::EnterScreen { x, y, .. } => {
                     self.remote_controlled.store(true, Ordering::Relaxed);
+                    release_all_modifiers();
                     inject_mouse_move_abs(x, y);
                 }
                 ControlPacket::LeaveScreen => {
