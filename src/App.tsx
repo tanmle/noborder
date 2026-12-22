@@ -759,7 +759,7 @@ export default function App() {
 
       {/* Compact Footer */}
       <footer className="compact-footer">
-        <span>v0.3.6 · Tray-first</span>
+        <span>v0.3.7 · Tray-first</span>
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
           {updateInfo && !updateInfo.has_update && (
             <span style={{ color: "var(--ok)" }}>Up to date</span>

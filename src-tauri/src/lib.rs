@@ -10,7 +10,7 @@ use coordinator::{AppSettings, Coordinator, DashboardStateDto};
 use noborder_core::PeerId;
 use tauri::{
     menu::{Menu, MenuItem},
-    tray::TrayIconBuilder,
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
     Manager, State,
 };
 use uuid::Uuid;
@@ -173,9 +173,25 @@ pub fn run() {
             let _tray = TrayIconBuilder::new()
                 .icon(app.default_window_icon().unwrap().clone())
                 .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        if let Some(win) = tray.app_handle().get_webview_window("main") {
+                            let _ = win.unminimize();
+                            let _ = win.show();
+                            let _ = win.set_focus();
+                        }
+                    }
+                })
                 .on_menu_event(|app, event| match event.id.as_ref() {
                     "show" => {
                         if let Some(win) = app.get_webview_window("main") {
+                            let _ = win.unminimize();
                             let _ = win.show();
                             let _ = win.set_focus();
                         }
@@ -213,6 +229,17 @@ pub fn run() {
                 api.prevent_close();
                 if let Some(win) = app.get_webview_window("main") {
                     let _ = win.hide();
+                }
+            }
+            tauri::RunEvent::WindowEvent {
+                label,
+                event: tauri::WindowEvent::Resized(_),
+                ..
+            } if label == "main" => {
+                if let Some(win) = app.get_webview_window("main") {
+                    if win.is_minimized().unwrap_or(false) {
+                        let _ = win.hide();
+                    }
                 }
             }
             tauri::RunEvent::Exit => {
