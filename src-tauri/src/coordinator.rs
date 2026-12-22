@@ -13,8 +13,8 @@ use noborder_core::{
 };
 use noborder_input::{
     get_displays, has_input_permissions, inject_key, inject_mouse_button, inject_mouse_move_abs,
-    inject_mouse_scroll, park_cursor_center, release_all_modifiers, set_cursor_hidden,
-    start_capture, stop_capture, LocalInputEvent,
+    inject_mouse_scroll, is_screen_locked, park_cursor_center, release_all_modifiers,
+    set_cursor_hidden, start_capture, stop_capture, LocalInputEvent,
 };
 use noborder_net::{
     get_primary_lan_ip, DiscoveredPeer, MdnsDiscovery, NetEvent, NetNode, DEFAULT_PORT,
@@ -125,6 +125,7 @@ pub struct Coordinator {
     manually_disconnected: Arc<RwLock<HashSet<PeerId>>>,
     swallow_local: Arc<AtomicBool>,
     remote_controlled: Arc<AtomicBool>,
+    screen_locked: Arc<AtomicBool>,
     input_tx: mpsc::UnboundedSender<LocalInputEvent>,
     capture_running: AtomicBool,
     buttons_mask: AtomicU32,
@@ -240,6 +241,7 @@ impl Coordinator {
             manually_disconnected: Arc::new(RwLock::new(HashSet::new())),
             swallow_local,
             remote_controlled: Arc::new(AtomicBool::new(false)),
+            screen_locked: Arc::new(AtomicBool::new(false)),
             input_tx,
             capture_running: AtomicBool::new(capture_running),
             buttons_mask: AtomicU32::new(0),
@@ -283,6 +285,28 @@ impl Coordinator {
             tokio::spawn(async move {
                 while let Some(ev) = input_rx.recv().await {
                     c.handle_local_input(ev, &app_c);
+                }
+            });
+        }
+
+        // 2b. Lock-screen watchdog: return cursor home & stop forwarding if workstation locks
+        {
+            let c = Arc::clone(&coord);
+            let app_c = app.clone();
+            tokio::spawn(async move {
+                let mut interval = tokio::time::interval(std::time::Duration::from_millis(250));
+                let mut was_locked = false;
+                loop {
+                    interval.tick().await;
+                    let locked = is_screen_locked();
+                    c.screen_locked.store(locked, Ordering::Relaxed);
+                    if locked && !was_locked {
+                        if c.router.read().is_remote() {
+                            c.return_home(None);
+                            let _ = app_c.emit("noborder://state", c.snapshot());
+                        }
+                    }
+                    was_locked = locked;
                 }
             });
         }
@@ -539,6 +563,14 @@ impl Coordinator {
     }
 
     fn handle_local_input(&self, ev: LocalInputEvent, app: &AppHandle) {
+        if self.screen_locked.load(Ordering::Relaxed) || is_screen_locked() {
+            self.screen_locked.store(true, Ordering::Relaxed);
+            if self.router.read().is_remote() {
+                self.return_home(None);
+                let _ = app.emit("noborder://state", self.snapshot());
+            }
+            return;
+        }
         let locked = self.settings.read().lock_to_current_screen;
         let now_ms = self.now_ms();
 

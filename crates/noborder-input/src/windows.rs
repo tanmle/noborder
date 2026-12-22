@@ -29,6 +29,34 @@ struct HookState {
 
 static HOOK_STATE: OnceLock<HookState> = OnceLock::new();
 
+pub fn is_screen_locked() -> bool {
+    unsafe {
+        use windows_sys::Win32::System::StationsAndDesktops::{
+            CloseDesktop, GetUserObjectInformationW, OpenInputDesktop, UOI_NAME,
+        };
+        let hdesk = OpenInputDesktop(0, 0, 0x0001);
+        if hdesk.is_null() {
+            return true;
+        }
+        let mut buf = [0u16; 64];
+        let mut needed = 0u32;
+        let ok = GetUserObjectInformationW(
+            hdesk,
+            UOI_NAME as i32,
+            buf.as_mut_ptr() as *mut _,
+            (buf.len() * 2) as u32,
+            &mut needed,
+        );
+        CloseDesktop(hdesk);
+        if ok == 0 {
+            return false;
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        let name = String::from_utf16_lossy(&buf[..len]);
+        !name.eq_ignore_ascii_case("Default")
+    }
+}
+
 pub fn get_displays() -> Vec<DisplayInfo> {
     let mut displays: Vec<DisplayInfo> = Vec::new();
     unsafe {

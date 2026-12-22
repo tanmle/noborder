@@ -66,6 +66,33 @@ pub fn request_input_permissions() -> bool {
     }
 }
 
+pub fn is_screen_locked() -> bool {
+    use core_foundation::base::{CFType, TCFType};
+    use core_foundation::boolean::CFBoolean;
+    use core_foundation::dictionary::{CFDictionary, CFDictionaryRef};
+    use core_foundation::string::CFString;
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGSessionCopyCurrentDictionary() -> CFDictionaryRef;
+    }
+
+    unsafe {
+        let dict_ref = CGSessionCopyCurrentDictionary();
+        if dict_ref.is_null() {
+            return false;
+        }
+        let dict: CFDictionary<CFString, CFType> = CFDictionary::wrap_under_create_rule(dict_ref);
+        let key = CFString::new("CGSSessionScreenIsLocked");
+        if let Some(val) = dict.find(&key) {
+            if let Some(b) = val.downcast::<CFBoolean>() {
+                return bool::from(b);
+            }
+        }
+        false
+    }
+}
+
 pub fn get_displays() -> Vec<DisplayInfo> {
     let Ok(ids) = CGDisplay::active_displays() else {
         return vec![];

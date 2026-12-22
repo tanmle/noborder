@@ -61,6 +61,15 @@ pub fn has_input_permissions() -> bool {
     return true;
 }
 
+pub fn is_screen_locked() -> bool {
+    #[cfg(target_os = "windows")]
+    return windows::is_screen_locked();
+    #[cfg(target_os = "macos")]
+    return macos::is_screen_locked();
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    return false;
+}
+
 pub fn request_input_permissions() -> bool {
     #[cfg(target_os = "macos")]
     return macos::request_input_permissions();
