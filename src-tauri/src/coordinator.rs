@@ -64,6 +64,8 @@ struct PersistedState {
     auto_connect: bool,
     #[serde(default)]
     aliases: HashMap<Uuid, String>,
+    #[serde(default)]
+    layout_offsets: HashMap<Uuid, (f32, f32)>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -114,6 +116,7 @@ pub struct Coordinator {
     peer_statuses: Arc<RwLock<HashMap<PeerId, PeerStatusDto>>>,
     pending_pairs: Arc<RwLock<Vec<PendingPairDto>>>,
     aliases: Arc<RwLock<HashMap<Uuid, String>>>,
+    layout_offsets: Arc<RwLock<HashMap<Uuid, (f32, f32)>>>,
     manually_disconnected: Arc<RwLock<HashSet<PeerId>>>,
     swallow_local: Arc<AtomicBool>,
     remote_controlled: Arc<AtomicBool>,
@@ -134,7 +137,8 @@ impl Coordinator {
         let _ = std::fs::create_dir_all(&state_dir);
         let state_path = state_dir.join("state.json");
 
-        let (self_id, trusted_set, auto_connect, aliases) = load_persisted_state(&state_path);
+        let (self_id, trusted_set, auto_connect, aliases, layout_offsets) =
+            load_persisted_state(&state_path);
         let mut settings = AppSettings::default();
         settings.auto_connect = auto_connect;
         if let Some(alias) = aliases.get(&self_id.0) {
@@ -226,6 +230,7 @@ impl Coordinator {
             peer_statuses: Arc::new(RwLock::new(HashMap::new())),
             pending_pairs: Arc::new(RwLock::new(Vec::new())),
             aliases: Arc::new(RwLock::new(aliases)),
+            layout_offsets: Arc::new(RwLock::new(layout_offsets)),
             manually_disconnected: Arc::new(RwLock::new(HashSet::new())),
             swallow_local,
             remote_controlled: Arc::new(AtomicBool::new(false)),
@@ -414,12 +419,30 @@ impl Coordinator {
             layout.move_node(peer_id, offset_x, offset_y);
             layout.snap_node(peer_id);
         }
+        self.record_layout_offsets();
         self.broadcast_layout_sync();
     }
 
     pub fn arrange_layout(&self) {
         self.layout.write().auto_arrange(self.self_id);
+        self.record_layout_offsets();
         self.broadcast_layout_sync();
+    }
+
+    fn record_layout_offsets(&self) {
+        {
+            let layout = self.layout.read();
+            let mut offsets = self.layout_offsets.write();
+            for node in &layout.nodes {
+                if node.peer_id == self.self_id {
+                    continue;
+                }
+                if let Some((dx, dy)) = layout.peer_delta(self.self_id, node.peer_id) {
+                    offsets.insert(node.peer_id.0, (dx, dy));
+                }
+            }
+        }
+        self.save_trusted();
     }
 
     fn broadcast_layout_sync(&self) {
@@ -479,6 +502,7 @@ impl Coordinator {
             trusted_peers: self.net.trusted_peers().into_iter().map(|p| p.0).collect(),
             auto_connect: self.settings.read().auto_connect,
             aliases: self.aliases.read().clone(),
+            layout_offsets: self.layout_offsets.read().clone(),
         };
         if let Ok(json) = serde_json::to_string_pretty(&state) {
             let _ = std::fs::write(&self.state_path, json);
@@ -663,14 +687,45 @@ impl Coordinator {
                 addr,
             } => {
                 self.manually_disconnected.write().remove(&peer_id);
-                self.layout.write().upsert_node(PeerLayoutNode {
-                    peer_id,
-                    name: name.clone(),
-                    os,
-                    offset_x: 0.0,
-                    offset_y: 0.0,
-                    displays,
-                });
+                let saved_offset = self.layout_offsets.read().get(&peer_id.0).copied();
+                {
+                    let mut layout = self.layout.write();
+                    if let Some((dx, dy)) = saved_offset {
+                        let (sx, sy) = layout
+                            .node(self.self_id)
+                            .map(|n| (n.offset_x, n.offset_y))
+                            .unwrap_or((0.0, 0.0));
+                        if let Some(existing) = layout.nodes.iter_mut().find(|n| n.peer_id == peer_id)
+                        {
+                            existing.name = name.clone();
+                            existing.os = os;
+                            existing.displays = displays;
+                            existing.offset_x = sx + dx;
+                            existing.offset_y = sy + dy;
+                        } else {
+                            layout.nodes.push(PeerLayoutNode {
+                                peer_id,
+                                name: name.clone(),
+                                os,
+                                offset_x: sx + dx,
+                                offset_y: sy + dy,
+                                displays,
+                            });
+                        }
+                    } else {
+                        layout.upsert_node(PeerLayoutNode {
+                            peer_id,
+                            name: name.clone(),
+                            os,
+                            offset_x: 0.0,
+                            offset_y: 0.0,
+                            displays,
+                        });
+                    }
+                }
+                if saved_offset.is_none() {
+                    self.record_layout_offsets();
+                }
                 self.peer_statuses.write().insert(
                     peer_id,
                     PeerStatusDto {
@@ -682,7 +737,7 @@ impl Coordinator {
                         addr: Some(addr.to_string()),
                     },
                 );
-                if self.self_id.0 < peer_id.0 {
+                if saved_offset.is_some() || self.self_id.0 < peer_id.0 {
                     if let Some((dx, dy)) = self.layout.read().peer_delta(self.self_id, peer_id) {
                         let _ = self
                             .net
@@ -735,6 +790,7 @@ impl Coordinator {
                 }
                 ControlPacket::LayoutSync { dx, dy } => {
                     self.layout.write().apply_peer_delta(self.self_id, from, dx, dy);
+                    self.record_layout_offsets();
                     let _ = app.emit("noborder://state", self.snapshot());
                 }
                 ControlPacket::MouseButton { button, pressed } => {
@@ -788,7 +844,15 @@ impl Coordinator {
     }
 }
 
-fn load_persisted_state(path: &PathBuf) -> (PeerId, HashSet<PeerId>, bool, HashMap<Uuid, String>) {
+fn load_persisted_state(
+    path: &PathBuf,
+) -> (
+    PeerId,
+    HashSet<PeerId>,
+    bool,
+    HashMap<Uuid, String>,
+    HashMap<Uuid, (f32, f32)>,
+) {
     if let Ok(raw) = std::fs::read_to_string(path) {
         if let Ok(st) = serde_json::from_str::<PersistedState>(&raw) {
             return (
@@ -796,8 +860,15 @@ fn load_persisted_state(path: &PathBuf) -> (PeerId, HashSet<PeerId>, bool, HashM
                 st.trusted_peers.into_iter().map(PeerId).collect(),
                 st.auto_connect,
                 st.aliases,
+                st.layout_offsets,
             );
         }
     }
-    (PeerId::new(), HashSet::new(), false, HashMap::new())
+    (
+        PeerId::new(),
+        HashSet::new(),
+        false,
+        HashMap::new(),
+        HashMap::new(),
+    )
 }
