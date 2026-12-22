@@ -37,6 +37,8 @@ pub struct AppSettings {
     pub receive_only: bool,
     #[serde(default)]
     pub auto_connect: bool,
+    #[serde(default)]
+    pub launch_at_startup: bool,
 }
 
 impl Default for AppSettings {
@@ -52,6 +54,7 @@ impl Default for AppSettings {
             lock_to_current_screen: false,
             receive_only: cfg!(target_os = "macos"),
             auto_connect: false,
+            launch_at_startup: false,
         }
     }
 }
@@ -62,6 +65,8 @@ struct PersistedState {
     trusted_peers: Vec<Uuid>,
     #[serde(default)]
     auto_connect: bool,
+    #[serde(default)]
+    launch_at_startup: bool,
     #[serde(default)]
     aliases: HashMap<Uuid, String>,
     #[serde(default)]
@@ -137,10 +142,11 @@ impl Coordinator {
         let _ = std::fs::create_dir_all(&state_dir);
         let state_path = state_dir.join("state.json");
 
-        let (self_id, trusted_set, auto_connect, aliases, layout_offsets) =
+        let (self_id, trusted_set, auto_connect, launch_at_startup, aliases, layout_offsets) =
             load_persisted_state(&state_path);
         let mut settings = AppSettings::default();
         settings.auto_connect = auto_connect;
+        settings.launch_at_startup = launch_at_startup;
         if let Some(alias) = aliases.get(&self_id.0) {
             settings.device_name = alias.clone();
         }
@@ -466,7 +472,11 @@ impl Coordinator {
     pub fn update_settings(&self, new_settings: AppSettings) {
         self.layout.write().corner_deadzone_px = new_settings.corner_deadzone_px;
         let receive_only = new_settings.receive_only;
+        let launch_at_startup = new_settings.launch_at_startup;
         *self.settings.write() = new_settings;
+        if let Err(e) = crate::autostart::set_autostart(launch_at_startup) {
+            warn!("Failed to update launch_at_startup: {}", e);
+        }
         self.save_trusted();
 
         if receive_only {
@@ -501,6 +511,7 @@ impl Coordinator {
             self_id: self.self_id.0,
             trusted_peers: self.net.trusted_peers().into_iter().map(|p| p.0).collect(),
             auto_connect: self.settings.read().auto_connect,
+            launch_at_startup: self.settings.read().launch_at_startup,
             aliases: self.aliases.read().clone(),
             layout_offsets: self.layout_offsets.read().clone(),
         };
@@ -850,6 +861,7 @@ fn load_persisted_state(
     PeerId,
     HashSet<PeerId>,
     bool,
+    bool,
     HashMap<Uuid, String>,
     HashMap<Uuid, (f32, f32)>,
 ) {
@@ -859,6 +871,7 @@ fn load_persisted_state(
                 PeerId(st.self_id),
                 st.trusted_peers.into_iter().map(PeerId).collect(),
                 st.auto_connect,
+                st.launch_at_startup,
                 st.aliases,
                 st.layout_offsets,
             );
@@ -867,6 +880,7 @@ fn load_persisted_state(
     (
         PeerId::new(),
         HashSet::new(),
+        false,
         false,
         HashMap::new(),
         HashMap::new(),

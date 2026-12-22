@@ -1,3 +1,4 @@
+mod autostart;
 mod coordinator;
 mod updater;
 
@@ -157,6 +158,12 @@ pub fn run() {
             let coord = tauri::async_runtime::block_on(Coordinator::init(handle))
                 .expect("Failed to initialize NoBorder coordinator");
             app.manage(AppState { coord });
+
+            if std::env::args().any(|a| a == "--minimized") {
+                if let Some(win) = app.get_webview_window("main") {
+                    let _ = win.hide();
+                }
+            }
 
             // System tray setup
             let show_item = MenuItem::with_id(app, "show", "Open NoBorder", true, None::<&str>)?;

@@ -85,6 +85,7 @@ interface AppSettings {
   lock_to_current_screen: boolean;
   receive_only: boolean;
   auto_connect: boolean;
+  launch_at_startup: boolean;
 }
 
 interface UpdateInfo {
@@ -679,6 +680,14 @@ export default function App() {
             <span className="peer-sub">Ctrl+Alt+Esc to return</span>
           </div>
           <label className="toggle-row">
+            <span>Launch at Startup (Tray)</span>
+            <input
+              type="checkbox"
+              checked={state.settings.launch_at_startup}
+              onChange={(e) => handleToggleSetting("launch_at_startup", e.target.checked)}
+            />
+          </label>
+          <label className="toggle-row">
             <span>Auto-Connect Trusted Peers</span>
             <input
               type="checkbox"
@@ -750,7 +759,7 @@ export default function App() {
 
       {/* Compact Footer */}
       <footer className="compact-footer">
-        <span>v0.3.5 · Tray-first</span>
+        <span>v0.3.6 · Tray-first</span>
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
           {updateInfo && !updateInfo.has_update && (
             <span style={{ color: "var(--ok)" }}>Up to date</span>
