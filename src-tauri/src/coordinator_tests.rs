@@ -168,7 +168,12 @@ impl Machine {
     }
 
     async fn start() -> Self {
-        Self::start_in(std::env::temp_dir().join(format!("noborder-e2e-{}", Uuid::new_v4()))).await
+        let machine = Self::start_in(std::env::temp_dir().join(format!("noborder-e2e-{}", Uuid::new_v4()))).await;
+        // Safe Mode is on by default on macOS; these machines must be able to control.
+        let mut settings = machine.coord.snapshot().settings;
+        settings.receive_only = false;
+        machine.coord.update_settings(settings);
+        machine
     }
 
     fn id(&self) -> PeerId {
