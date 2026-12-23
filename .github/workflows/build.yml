@@ -25,7 +25,8 @@ jobs:
         include:
           - os: windows-latest
             target: x86_64-pc-windows-msvc
-          - os: macos-latest
+          # Intel runner: the arm64 macOS pool keeps failing to assign a runner.
+          - os: macos-15-intel
             target: universal-apple-darwin
     runs-on: ${{ matrix.os }}
     steps:
@@ -35,7 +36,7 @@ jobs:
           node-version: 22
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.os == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || 'x86_64-pc-windows-msvc' }}
+          targets: ${{ startsWith(matrix.os, 'macos') && 'aarch64-apple-darwin,x86_64-apple-darwin' || 'x86_64-pc-windows-msvc' }}
       - name: Install frontend dependencies
         run: npm ci
       - name: Build frontend
