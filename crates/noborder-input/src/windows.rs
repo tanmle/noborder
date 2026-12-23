@@ -1,6 +1,7 @@
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{mpsc as std_mpsc, Arc, OnceLock};
+use std::thread::JoinHandle;
 
 use anyhow::{anyhow, Result};
 use noborder_core::{DisplayInfo, KeyCode, Modifiers, MouseBtn};
@@ -12,7 +13,7 @@ use windows_sys::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
 };
 use windows_sys::Win32::System::Threading::{
-    GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
+    GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
 };
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
@@ -27,6 +28,13 @@ struct HookState {
 }
 
 static HOOK_STATE: OnceLock<HookState> = OnceLock::new();
+
+struct HookThread {
+    id: u32,
+    handle: JoinHandle<()>,
+}
+
+static HOOK_THREAD: Mutex<Option<HookThread>> = Mutex::new(None);
 
 pub fn is_screen_locked() -> bool {
     unsafe {
@@ -126,25 +134,39 @@ pub fn start_capture(
     swallow_events: Arc<AtomicBool>,
     tx: mpsc::UnboundedSender<LocalInputEvent>,
 ) -> Result<()> {
-    let _ = HOOK_STATE.set(HookState {
+    let mut running = HOOK_THREAD.lock();
+    if running.is_some() {
+        return Ok(());
+    }
+    let state = HOOK_STATE.get_or_init(|| HookState {
         swallow: swallow_events,
         tx,
         last_pos: Mutex::new(None),
     });
+    *state.last_pos.lock() = None;
 
-    std::thread::Builder::new()
+    let (ready_tx, ready_rx) = std_mpsc::channel::<u32>();
+    let handle = std::thread::Builder::new()
         .name("noborder-win-hook".into())
-        .spawn(|| unsafe {
+        .spawn(move || unsafe {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
             let mouse_hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook_proc), std::ptr::null_mut(), 0);
             let kbd_hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kbd_hook_proc), std::ptr::null_mut(), 0);
             if mouse_hook.is_null() || kbd_hook.is_null() {
                 error!("Failed to install Windows low-level input hooks");
+                for hook in [mouse_hook, kbd_hook] {
+                    if !hook.is_null() {
+                        UnhookWindowsHookEx(hook);
+                    }
+                }
                 return;
             }
             info!("Windows low-level mouse & keyboard hooks active");
 
             let mut msg: MSG = std::mem::zeroed();
+            // Creates the message queue, so a WM_QUIT from stop_capture can't get lost.
+            PeekMessageW(&mut msg, std::ptr::null_mut(), WM_USER, WM_USER, PM_NOREMOVE);
+            let _ = ready_tx.send(GetCurrentThreadId());
             while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -156,7 +178,18 @@ pub fn start_capture(
         })
         .map_err(|e| anyhow!("Failed to spawn Windows hook thread: {}", e))?;
 
+    let id = ready_rx
+        .recv()
+        .map_err(|_| anyhow!("Windows refused the low-level input hooks"))?;
+    *running = Some(HookThread { id, handle });
     Ok(())
+}
+
+pub fn stop_capture() {
+    if let Some(thread) = HOOK_THREAD.lock().take() {
+        unsafe { PostThreadMessageW(thread.id, WM_QUIT, 0, 0) };
+        let _ = thread.handle.join();
+    }
 }
 
 unsafe extern "system" fn mouse_hook_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -292,7 +325,7 @@ unsafe extern "system" fn kbd_hook_proc(code: i32, wparam: WPARAM, lparam: LPARA
             let swallow = state.swallow.load(Ordering::Relaxed);
             let msg = wparam as u32;
             let pressed = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN;
-            let key = vk_to_keycode(kb.vkCode);
+            let key = vk_to_keycode(kb.vkCode, kb.flags & LLKHF_EXTENDED != 0);
 
             let mut current_mods = Modifiers {
                 shift: (GetAsyncKeyState(VK_SHIFT as i32) as u16 & 0x8000) != 0,
@@ -482,6 +515,15 @@ pub fn inject_key(key: KeyCode, pressed: bool) {
             | KeyCode::MetaRight
             | KeyCode::ControlRight
             | KeyCode::AltRight
+            | KeyCode::NumpadDivide
+            | KeyCode::NumpadEnter
+            | KeyCode::PrintScreen
+            | KeyCode::VolumeUp
+            | KeyCode::VolumeDown
+            | KeyCode::VolumeMute
+            | KeyCode::MediaPlayPause
+            | KeyCode::MediaNext
+            | KeyCode::MediaPrev
     ) {
         flags |= KEYEVENTF_EXTENDEDKEY;
     }
@@ -503,7 +545,7 @@ pub fn inject_key(key: KeyCode, pressed: bool) {
     }
 }
 
-fn vk_to_keycode(vk: u32) -> KeyCode {
+fn vk_to_keycode(vk: u32, extended: bool) -> KeyCode {
     match vk as u16 {
         0x41 => KeyCode::KeyA, 0x42 => KeyCode::KeyB, 0x43 => KeyCode::KeyC, 0x44 => KeyCode::KeyD,
         0x45 => KeyCode::KeyE, 0x46 => KeyCode::KeyF, 0x47 => KeyCode::KeyG, 0x48 => KeyCode::KeyH,
@@ -523,6 +565,7 @@ fn vk_to_keycode(vk: u32) -> KeyCode {
         VK_TAB => KeyCode::Tab,
         VK_CAPITAL => KeyCode::CapsLock,
         VK_SPACE => KeyCode::Space,
+        VK_RETURN if extended => KeyCode::NumpadEnter,
         VK_RETURN => KeyCode::Enter,
         VK_BACK => KeyCode::Backspace,
         VK_DELETE => KeyCode::Delete,
@@ -554,6 +597,30 @@ fn vk_to_keycode(vk: u32) -> KeyCode {
         VK_OEM_COMMA => KeyCode::Comma,
         VK_OEM_PERIOD => KeyCode::Period,
         VK_OEM_2 => KeyCode::Slash,
+        VK_NUMPAD0 => KeyCode::Numpad0,
+        VK_NUMPAD1 => KeyCode::Numpad1,
+        VK_NUMPAD2 => KeyCode::Numpad2,
+        VK_NUMPAD3 => KeyCode::Numpad3,
+        VK_NUMPAD4 => KeyCode::Numpad4,
+        VK_NUMPAD5 => KeyCode::Numpad5,
+        VK_NUMPAD6 => KeyCode::Numpad6,
+        VK_NUMPAD7 => KeyCode::Numpad7,
+        VK_NUMPAD8 => KeyCode::Numpad8,
+        VK_NUMPAD9 => KeyCode::Numpad9,
+        VK_ADD => KeyCode::NumpadAdd,
+        VK_SUBTRACT => KeyCode::NumpadSubtract,
+        VK_MULTIPLY => KeyCode::NumpadMultiply,
+        VK_DIVIDE => KeyCode::NumpadDivide,
+        VK_DECIMAL => KeyCode::NumpadDecimal,
+        VK_VOLUME_UP => KeyCode::VolumeUp,
+        VK_VOLUME_DOWN => KeyCode::VolumeDown,
+        VK_VOLUME_MUTE => KeyCode::VolumeMute,
+        VK_MEDIA_PLAY_PAUSE => KeyCode::MediaPlayPause,
+        VK_MEDIA_NEXT_TRACK => KeyCode::MediaNext,
+        VK_MEDIA_PREV_TRACK => KeyCode::MediaPrev,
+        VK_SNAPSHOT => KeyCode::PrintScreen,
+        VK_SCROLL => KeyCode::ScrollLock,
+        VK_PAUSE => KeyCode::Pause,
         other => KeyCode::Unknown(other as u32),
     }
 }
@@ -609,6 +676,92 @@ fn keycode_to_vk(key: KeyCode) -> Option<u16> {
         KeyCode::Comma => VK_OEM_COMMA,
         KeyCode::Period => VK_OEM_PERIOD,
         KeyCode::Slash => VK_OEM_2,
+        KeyCode::NumpadEnter => VK_RETURN,
+        KeyCode::Numpad0 => VK_NUMPAD0,
+        KeyCode::Numpad1 => VK_NUMPAD1,
+        KeyCode::Numpad2 => VK_NUMPAD2,
+        KeyCode::Numpad3 => VK_NUMPAD3,
+        KeyCode::Numpad4 => VK_NUMPAD4,
+        KeyCode::Numpad5 => VK_NUMPAD5,
+        KeyCode::Numpad6 => VK_NUMPAD6,
+        KeyCode::Numpad7 => VK_NUMPAD7,
+        KeyCode::Numpad8 => VK_NUMPAD8,
+        KeyCode::Numpad9 => VK_NUMPAD9,
+        KeyCode::NumpadAdd => VK_ADD,
+        KeyCode::NumpadSubtract => VK_SUBTRACT,
+        KeyCode::NumpadMultiply => VK_MULTIPLY,
+        KeyCode::NumpadDivide => VK_DIVIDE,
+        KeyCode::NumpadDecimal => VK_DECIMAL,
+        KeyCode::VolumeUp => VK_VOLUME_UP,
+        KeyCode::VolumeDown => VK_VOLUME_DOWN,
+        KeyCode::VolumeMute => VK_VOLUME_MUTE,
+        KeyCode::MediaPlayPause => VK_MEDIA_PLAY_PAUSE,
+        KeyCode::MediaNext => VK_MEDIA_NEXT_TRACK,
+        KeyCode::MediaPrev => VK_MEDIA_PREV_TRACK,
+        KeyCode::PrintScreen => VK_SNAPSHOT,
+        KeyCode::ScrollLock => VK_SCROLL,
+        KeyCode::Pause => VK_PAUSE,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn numpad_media_and_system_keys_survive_the_round_trip() {
+        use KeyCode::*;
+        for key in [
+            Numpad0, Numpad1, Numpad2, Numpad3, Numpad4, Numpad5, Numpad6, Numpad7, Numpad8,
+            Numpad9, NumpadAdd, NumpadSubtract, NumpadMultiply, NumpadDivide, NumpadDecimal,
+            VolumeUp, VolumeDown, VolumeMute, MediaPlayPause, MediaNext, MediaPrev, PrintScreen,
+            ScrollLock, Pause, Enter,
+        ] {
+            let vk = keycode_to_vk(key).unwrap();
+            assert_eq!(vk_to_keycode(vk as u32, false), key);
+        }
+        let vk = keycode_to_vk(NumpadEnter).unwrap();
+        assert_eq!(vk_to_keycode(vk as u32, true), NumpadEnter);
+    }
+
+    fn type_f24() {
+        for flags in [0, KEYEVENTF_KEYUP] {
+            let input = INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT { wVk: VK_F24, wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: 0 },
+                },
+            };
+            unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) };
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    #[test]
+    #[ignore = "installs real input hooks; needs an interactive desktop"]
+    fn capture_stops_and_restarts_without_duplicating_events() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let swallow = Arc::new(AtomicBool::new(false));
+        let mut f24_events = || {
+            type_f24();
+            let mut n = 0;
+            while let Ok(ev) = rx.try_recv() {
+                if matches!(ev, LocalInputEvent::Key { key: KeyCode::Unknown(vk), .. } if vk == VK_F24 as u32) {
+                    n += 1;
+                }
+            }
+            n
+        };
+
+        start_capture(Arc::clone(&swallow), tx.clone()).unwrap();
+        start_capture(Arc::clone(&swallow), tx.clone()).unwrap();
+        assert_eq!(f24_events(), 2);
+        stop_capture();
+        assert_eq!(f24_events(), 0);
+        start_capture(swallow, tx).unwrap();
+        assert_eq!(f24_events(), 2);
+        stop_capture();
+    }
 }

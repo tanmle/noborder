@@ -401,9 +401,9 @@ impl NetNode {
             .map_err(|_| anyhow!("Peer {:?} control lane closed", peer_id))
     }
 
-    /// Reliable bulk lane (clipboard, files): each message gets its own stream
-    /// so large payloads never delay keystrokes.
-    pub async fn send_bulk(&self, peer_id: PeerId, pkt: &ControlPacket) -> Result<()> {
+    /// Reliable bulk lane (files): the packets share one stream, so they arrive
+    /// in order, separate from the input lane so they never delay keystrokes.
+    pub async fn send_bulk(&self, peer_id: PeerId, packets: &[ControlPacket]) -> Result<()> {
         let conn = {
             let links = self.inner.links.read();
             links
@@ -411,7 +411,7 @@ impl NetNode {
                 .map(|l| l.conn.clone())
                 .ok_or_else(|| anyhow!("Peer {:?} not connected", peer_id))?
         };
-        send_framed_packet(&conn, pkt).await
+        send_framed_packets(&conn, packets).await
     }
 
     pub async fn broadcast_bulk(&self, pkt: &ControlPacket) {
@@ -517,7 +517,7 @@ impl NetNode {
         });
 
         // Stream acceptor: every incoming uni stream is read frame-by-frame in
-        // order until it ends (the input lane never ends; bulk streams carry one frame).
+        // order until it ends (the input lane never ends; bulk streams end after their last frame).
         let inner = Arc::clone(&self.inner);
         tokio::spawn(async move {
             while let Ok(recv) = conn.accept_uni().await {
@@ -625,10 +625,16 @@ fn parse_hello(pkt: ControlPacket) -> Result<PeerHello> {
 }
 
 async fn send_framed_packet(conn: &Connection, pkt: &ControlPacket) -> Result<()> {
-    let payload = encode_control(pkt)?;
+    send_framed_packets(conn, std::slice::from_ref(pkt)).await
+}
+
+async fn send_framed_packets(conn: &Connection, packets: &[ControlPacket]) -> Result<()> {
     let mut stream = conn.open_uni().await?;
-    stream.write_all(&(payload.len() as u32).to_be_bytes()).await?;
-    stream.write_all(&payload).await?;
+    for pkt in packets {
+        let payload = encode_control(pkt)?;
+        stream.write_all(&(payload.len() as u32).to_be_bytes()).await?;
+        stream.write_all(&payload).await?;
+    }
     stream.finish()?;
     Ok(())
 }
@@ -719,5 +725,43 @@ mod tests {
 
         node_a.disconnect_peer(id_b);
         assert!(!node_a.is_connected(id_b));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn bulk_packets_arrive_in_the_order_sent() {
+        let (tx_a, _rx_a) = mpsc::unbounded_channel();
+        let (tx_b, mut rx_b) = mpsc::unbounded_channel();
+        let id_b = PeerId::new();
+        let (node_a, _) = NetNode::start(PeerId::new(), "A".into(), vec![], 0, HashSet::new(), tx_a)
+            .await
+            .unwrap();
+        let (node_b, port_b) = NetNode::start(id_b, "B".into(), vec![], 0, HashSet::new(), tx_b)
+            .await
+            .unwrap();
+        let addr_b: SocketAddr = format!("127.0.0.1:{}", port_b).parse().unwrap();
+        node_a.connect_and_pair(addr_b, Some(node_b.pin())).await.unwrap();
+
+        const CHUNKS: u64 = 64;
+        let transfer_id = uuid::Uuid::new_v4();
+        let packets: Vec<_> = (0..CHUNKS)
+            .map(|offset| ControlPacket::FileChunk {
+                transfer_id,
+                offset,
+                // Uneven sizes let a later chunk finish first if they can race.
+                data: vec![0; if offset % 2 == 0 { 256 * 1024 } else { 16 }],
+                is_last: offset + 1 == CHUNKS,
+            })
+            .collect();
+        let sender = node_a.clone();
+        tokio::spawn(async move { sender.send_bulk(id_b, &packets).await });
+
+        let mut offsets = Vec::new();
+        while offsets.len() < CHUNKS as usize {
+            let ev = tokio::time::timeout(Duration::from_secs(10), rx_b.recv()).await.unwrap();
+            if let Some(NetEvent::Control { packet: ControlPacket::FileChunk { offset, .. }, .. }) = ev {
+                offsets.push(offset);
+            }
+        }
+        assert_eq!(offsets, (0..CHUNKS).collect::<Vec<_>>());
     }
 }

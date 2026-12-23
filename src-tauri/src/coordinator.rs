@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
@@ -14,7 +14,7 @@ use noborder_core::{
 use noborder_input::{
     get_displays, has_input_permissions, inject_key, inject_mouse_button, inject_mouse_move_abs,
     inject_mouse_scroll, is_screen_locked, park_cursor_center, release_all_modifiers,
-    set_cursor_hidden, start_capture, stop_capture, LocalInputEvent,
+    release_injected_buttons, set_cursor_hidden, start_capture, stop_capture, LocalInputEvent,
 };
 use noborder_net::{
     get_primary_lan_ip, DiscoveredPeer, MdnsDiscovery, NetEvent, NetNode, DEFAULT_PORT,
@@ -27,17 +27,15 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct AppSettings {
     pub device_name: String,
     pub swap_cmd_ctrl: bool,
     pub sync_clipboard: bool,
     pub corner_deadzone_px: f32,
     pub lock_to_current_screen: bool,
-    #[serde(default)]
     pub receive_only: bool,
-    #[serde(default)]
     pub auto_connect: bool,
-    #[serde(default)]
     pub launch_at_startup: bool,
 }
 
@@ -63,10 +61,8 @@ impl Default for AppSettings {
 struct PersistedState {
     self_id: Uuid,
     trusted_peers: Vec<Uuid>,
-    #[serde(default)]
-    auto_connect: bool,
-    #[serde(default)]
-    launch_at_startup: bool,
+    #[serde(flatten)]
+    settings: AppSettings,
     #[serde(default)]
     aliases: HashMap<Uuid, String>,
     #[serde(default)]
@@ -143,14 +139,15 @@ impl Coordinator {
         let _ = std::fs::create_dir_all(&state_dir);
         let state_path = state_dir.join("state.json");
 
-        let (self_id, trusted_set, auto_connect, launch_at_startup, aliases, layout_offsets) =
-            load_persisted_state(&state_path);
-        let mut settings = AppSettings::default();
-        settings.auto_connect = auto_connect;
-        settings.launch_at_startup = launch_at_startup;
-        if let Some(alias) = aliases.get(&self_id.0) {
-            settings.device_name = alias.clone();
-        }
+        let PersistedState {
+            self_id,
+            trusted_peers,
+            settings,
+            aliases,
+            layout_offsets,
+        } = load_persisted_state(&state_path);
+        let self_id = PeerId(self_id);
+        let trusted_set: HashSet<PeerId> = trusted_peers.into_iter().map(PeerId).collect();
         let displays = get_displays();
         let self_os = OsKind::current();
 
@@ -195,6 +192,7 @@ impl Coordinator {
         };
 
         let mut layout = VirtualLayout::new();
+        layout.corner_deadzone_px = settings.corner_deadzone_px;
         layout.upsert_node(PeerLayoutNode {
             peer_id: self_id,
             name: settings.device_name.clone(),
@@ -439,7 +437,6 @@ impl Coordinator {
         if self.router.read().active() == peer_id {
             self.return_home(None);
         }
-        self.remote_controlled.store(false, Ordering::Relaxed);
         self.net.disconnect_peer(peer_id);
     }
 
@@ -505,10 +502,11 @@ impl Coordinator {
 
         if receive_only {
             if self.capture_running.swap(false, Ordering::SeqCst) {
+                stop_capture();
                 if self.router.read().is_remote() {
                     self.return_home(None);
                 }
-                stop_capture();
+                self.buttons_mask.store(0, Ordering::Relaxed);
             }
         } else if !self.capture_running.swap(true, Ordering::SeqCst) {
             if let Err(e) = start_capture(Arc::clone(&self.swallow_local), self.input_tx.clone()) {
@@ -524,18 +522,14 @@ impl Coordinator {
 
     pub async fn send_file(&self, peer_id: PeerId, path: PathBuf) -> Result<()> {
         let packets = self.files.prepare_outgoing(&path)?;
-        for pkt in packets {
-            self.net.send_bulk(peer_id, &pkt).await?;
-        }
-        Ok(())
+        self.net.send_bulk(peer_id, &packets).await
     }
 
     fn save_trusted(&self) {
         let state = PersistedState {
             self_id: self.self_id.0,
             trusted_peers: self.net.trusted_peers().into_iter().map(|p| p.0).collect(),
-            auto_connect: self.settings.read().auto_connect,
-            launch_at_startup: self.settings.read().launch_at_startup,
+            settings: self.settings.read().clone(),
             aliases: self.aliases.read().clone(),
             layout_offsets: self.layout_offsets.read().clone(),
         };
@@ -563,6 +557,10 @@ impl Coordinator {
     }
 
     fn handle_local_input(&self, ev: LocalInputEvent, app: &AppHandle) {
+        // Events captured just before Safe Mode was switched on may still be queued.
+        if self.settings.read().receive_only {
+            return;
+        }
         if self.screen_locked.load(Ordering::Relaxed) || is_screen_locked() {
             self.screen_locked.store(true, Ordering::Relaxed);
             if self.router.read().is_remote() {
@@ -800,7 +798,10 @@ impl Coordinator {
                 if self.router.read().active() == peer_id {
                     self.return_home(None);
                 }
-                self.remote_controlled.store(false, Ordering::Relaxed);
+                if self.remote_controlled.swap(false, Ordering::Relaxed) {
+                    release_all_modifiers();
+                    release_injected_buttons();
+                }
                 self.layout.write().remove_node(peer_id);
                 self.peer_statuses.write().remove(&peer_id);
                 let _ = app.emit("noborder://state", self.snapshot());
@@ -831,6 +832,7 @@ impl Coordinator {
                         self.return_home(None);
                     }
                     release_all_modifiers();
+                    release_injected_buttons();
                     let _ = app.emit("noborder://state", self.snapshot());
                 }
                 ControlPacket::LayoutSync { dx, dy } => {
@@ -889,34 +891,72 @@ impl Coordinator {
     }
 }
 
-fn load_persisted_state(
-    path: &PathBuf,
-) -> (
-    PeerId,
-    HashSet<PeerId>,
-    bool,
-    bool,
-    HashMap<Uuid, String>,
-    HashMap<Uuid, (f32, f32)>,
-) {
-    if let Ok(raw) = std::fs::read_to_string(path) {
-        if let Ok(st) = serde_json::from_str::<PersistedState>(&raw) {
-            return (
-                PeerId(st.self_id),
-                st.trusted_peers.into_iter().map(PeerId).collect(),
-                st.auto_connect,
-                st.launch_at_startup,
-                st.aliases,
-                st.layout_offsets,
-            );
-        }
+fn load_persisted_state(path: &Path) -> PersistedState {
+    let mut state = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<PersistedState>(&raw).ok())
+        .unwrap_or_else(|| PersistedState {
+            self_id: Uuid::new_v4(),
+            trusted_peers: Vec::new(),
+            settings: AppSettings::default(),
+            aliases: HashMap::new(),
+            layout_offsets: HashMap::new(),
+        });
+    // The alias is the only user-chosen name; otherwise follow the current hostname.
+    state.settings.device_name = state
+        .aliases
+        .get(&state.self_id)
+        .cloned()
+        .unwrap_or_else(|| AppSettings::default().device_name);
+    if cfg!(target_os = "macos") {
+        state.settings.receive_only = true;
     }
-    (
-        PeerId::new(),
-        HashSet::new(),
-        false,
-        false,
-        HashMap::new(),
-        HashMap::new(),
-    )
+    state
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn load(json: &str) -> PersistedState {
+        let path = std::env::temp_dir().join(format!("noborder-test-{}.json", Uuid::new_v4()));
+        std::fs::write(&path, json).unwrap();
+        let state = load_persisted_state(&path);
+        std::fs::remove_file(&path).unwrap();
+        state
+    }
+
+    #[test]
+    fn settings_survive_a_restart() {
+        let mut saved = load("");
+        saved.settings.receive_only = true;
+        saved.settings.swap_cmd_ctrl = false;
+        saved.settings.sync_clipboard = false;
+        saved.settings.lock_to_current_screen = true;
+        saved.layout_offsets.insert(Uuid::new_v4(), (1.5, -2.0));
+
+        let loaded = load(&serde_json::to_string(&saved).unwrap());
+        assert!(loaded.settings.receive_only);
+        assert!(!loaded.settings.swap_cmd_ctrl);
+        assert!(!loaded.settings.sync_clipboard);
+        assert!(loaded.settings.lock_to_current_screen);
+        assert_eq!(loaded.self_id, saved.self_id);
+        assert_eq!(loaded.layout_offsets, saved.layout_offsets);
+    }
+
+    #[test]
+    fn state_file_from_v0_3_9_keeps_its_identity_and_settings() {
+        let id = Uuid::new_v4();
+        let peer = Uuid::new_v4();
+        let loaded = load(&format!(
+            r#"{{"self_id":"{id}","trusted_peers":["{peer}"],"auto_connect":true,
+                "launch_at_startup":true,"aliases":{{"{id}":"Desk"}},"layout_offsets":{{"{peer}":[1920.0,0.0]}}}}"#
+        ));
+        assert_eq!(loaded.self_id, id);
+        assert_eq!(loaded.trusted_peers, vec![peer]);
+        assert!(loaded.settings.auto_connect && loaded.settings.launch_at_startup);
+        assert!(loaded.settings.swap_cmd_ctrl && loaded.settings.sync_clipboard);
+        assert_eq!(loaded.settings.device_name, "Desk");
+        assert_eq!(loaded.layout_offsets[&peer], (1920.0, 0.0));
+    }
 }

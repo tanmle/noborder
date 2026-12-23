@@ -153,6 +153,9 @@ pub fn run() {
         .init();
 
     tauri::Builder::default()
+        // Windows skips our low-level keyboard hook while a window of this process
+        // is focused and registered for raw input, which tao does by default.
+        .device_event_filter(tauri::DeviceEventFilter::Always)
         .setup(|app| {
             let handle = app.handle().clone();
             let coord = tauri::async_runtime::block_on(Coordinator::init(handle))

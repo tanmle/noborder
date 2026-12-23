@@ -2078,7 +2078,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "noborder"
-version = "0.3.9"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "dirs 5.0.1",
@@ -2100,7 +2100,7 @@ dependencies = [
 
 [[package]]
 name = "noborder-clipboard"
-version = "0.3.9"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "arboard",
@@ -2118,7 +2118,7 @@ dependencies = [
 
 [[package]]
 name = "noborder-core"
-version = "0.3.9"
+version = "0.4.0"
 dependencies = [
  "bincode",
  "bytes",
@@ -2129,13 +2129,17 @@ dependencies = [
 
 [[package]]
 name = "noborder-input"
-version = "0.3.9"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "core-foundation",
  "core-graphics",
  "libc",
  "noborder-core",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-core-graphics",
+ "objc2-foundation",
  "parking_lot",
  "thiserror 2.0.21",
  "tokio",
@@ -2145,7 +2149,7 @@ dependencies = [
 
 [[package]]
 name = "noborder-net"
-version = "0.3.9"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "bincode",

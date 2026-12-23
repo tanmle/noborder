@@ -272,28 +272,29 @@ pub fn start_capture(
 
 pub fn inject_mouse_move_delta(dx: f32, dy: f32) {
     let (x, y) = *LAST_INJECTED_POS.lock();
-    inject_mouse_move_abs(x as f32 + dx, y as f32 + dy);
+    inject_mouse_move_abs(x as f32 + dx, y as f32 + dy, None);
 }
 
-pub fn inject_mouse_move_abs(x: f32, y: f32) {
+pub fn inject_mouse_move_abs(x: f32, y: f32, dragging: Option<MouseBtn>) {
     *LAST_INJECTED_POS.lock() = (x as f64, y as f64);
     let pt = CGPoint::new(x as f64, y as f64);
     let _ = CGDisplay::warp_mouse_cursor_position(pt);
     let Ok(src) = CGEventSource::new(CGEventSourceStateID::CombinedSessionState) else {
         return;
     };
-    if let Ok(ev) = CGEvent::new_mouse_event(
-        src,
-        CGEventType::MouseMoved,
-        pt,
-        core_graphics::event::CGMouseButton::Left,
-    ) {
+    let (etype, cg_btn) = match dragging {
+        None => (CGEventType::MouseMoved, core_graphics::event::CGMouseButton::Left),
+        Some(MouseBtn::Left) => (CGEventType::LeftMouseDragged, core_graphics::event::CGMouseButton::Left),
+        Some(MouseBtn::Right) => (CGEventType::RightMouseDragged, core_graphics::event::CGMouseButton::Right),
+        Some(_) => (CGEventType::OtherMouseDragged, core_graphics::event::CGMouseButton::Center),
+    };
+    if let Ok(ev) = CGEvent::new_mouse_event(src, etype, pt, cg_btn) {
         ev.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, NOBORDER_EVENT_TAG as i64);
         ev.post(CGEventTapLocation::HID);
     }
 }
 
-pub fn inject_mouse_button(button: MouseBtn, pressed: bool) {
+pub fn inject_mouse_button(button: MouseBtn, pressed: bool, click_count: i64) {
     let Ok(src) = CGEventSource::new(CGEventSourceStateID::CombinedSessionState) else {
         return;
     };
@@ -308,7 +309,7 @@ pub fn inject_mouse_button(button: MouseBtn, pressed: bool) {
         (_, false) => (CGEventType::OtherMouseUp, core_graphics::event::CGMouseButton::Center),
     };
     if let Ok(ev) = CGEvent::new_mouse_event(src, etype, cur, cg_btn) {
-        ev.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, 1);
+        ev.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, click_count);
         ev.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, NOBORDER_EVENT_TAG as i64);
         ev.post(CGEventTapLocation::HID);
     }
@@ -331,7 +332,51 @@ pub fn inject_mouse_scroll(dx: f32, dy: f32, _is_pixel: bool) {
     }
 }
 
+/// macOS has no virtual keycode for media keys: they are `NX_SYSDEFINED` events
+/// carrying an `NX_KEYTYPE_*` code (IOKit `ev_keymap.h`).
+fn media_key_type(key: KeyCode) -> Option<isize> {
+    Some(match key {
+        KeyCode::VolumeUp => 0,
+        KeyCode::VolumeDown => 1,
+        KeyCode::VolumeMute => 7,
+        KeyCode::MediaPlayPause => 16,
+        KeyCode::MediaNext => 17,
+        KeyCode::MediaPrev => 18,
+        _ => return None,
+    })
+}
+
+fn inject_media_key(key_type: isize, pressed: bool) {
+    use objc2_app_kit::{NSEvent, NSEventModifierFlags, NSEventType};
+    use objc2_core_graphics::{CGEvent, CGEventTapLocation};
+    use objc2_foundation::NSPoint;
+
+    const NX_SUBTYPE_AUX_CONTROL_BUTTONS: i16 = 8;
+    let state: isize = if pressed { 0xA } else { 0xB };
+
+    objc2::rc::autoreleasepool(|_| {
+        let event = NSEvent::otherEventWithType_location_modifierFlags_timestamp_windowNumber_context_subtype_data1_data2(
+            NSEventType::SystemDefined,
+            NSPoint::new(0.0, 0.0),
+            NSEventModifierFlags(state as usize * 0x100),
+            0.0,
+            0,
+            None,
+            NX_SUBTYPE_AUX_CONTROL_BUTTONS,
+            (key_type << 16) | (state << 8),
+            -1,
+        );
+        if let Some(cg_event) = event.and_then(|e| e.CGEvent()) {
+            CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&cg_event));
+        }
+    });
+}
+
 pub fn inject_key(key: KeyCode, pressed: bool, modifiers: Modifiers) {
+    if let Some(key_type) = media_key_type(key) {
+        inject_media_key(key_type, pressed);
+        return;
+    }
     let Some(mac_code) = keycode_to_mac(key) else {
         return;
     };
@@ -433,6 +478,15 @@ fn keycode_to_mac(key: KeyCode) -> Option<u16> {
         KeyCode::Backslash => 42, KeyCode::Semicolon => 41,
         KeyCode::Quote => 39, KeyCode::Backquote => 50,
         KeyCode::Comma => 43, KeyCode::Period => 47, KeyCode::Slash => 44,
+        KeyCode::Numpad0 => 82, KeyCode::Numpad1 => 83, KeyCode::Numpad2 => 84,
+        KeyCode::Numpad3 => 85, KeyCode::Numpad4 => 86, KeyCode::Numpad5 => 87,
+        KeyCode::Numpad6 => 88, KeyCode::Numpad7 => 89, KeyCode::Numpad8 => 91,
+        KeyCode::Numpad9 => 92,
+        KeyCode::NumpadDecimal => 65, KeyCode::NumpadMultiply => 67,
+        KeyCode::NumpadAdd => 69, KeyCode::NumpadDivide => 75,
+        KeyCode::NumpadEnter => 76, KeyCode::NumpadSubtract => 78,
+        // Macs treat these PC keys as F13, F14 and F15.
+        KeyCode::PrintScreen => 105, KeyCode::ScrollLock => 107, KeyCode::Pause => 113,
         _ => return None,
     })
 }

@@ -1,14 +1,19 @@
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use std::time::Instant;
 
 use anyhow::Result;
 use noborder_core::{DisplayInfo, KeyCode, Modifiers, MouseBtn};
+use parking_lot::Mutex;
 use tokio::sync::mpsc;
 
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "macos")]
 mod macos;
+mod pointer;
+
+static INJECTED: Mutex<pointer::InjectedPointer> = Mutex::new(pointer::InjectedPointer::new());
 
 pub const NOBORDER_EVENT_TAG: usize = 0x4E4F_424F;
 
@@ -93,6 +98,8 @@ pub fn start_capture(
 }
 
 pub fn stop_capture() {
+    #[cfg(target_os = "windows")]
+    windows::stop_capture();
     #[cfg(target_os = "macos")]
     macos::stop_capture();
 }
@@ -105,10 +112,11 @@ pub fn inject_mouse_move_delta(dx: f32, dy: f32) {
 }
 
 pub fn inject_mouse_move_abs(x: f32, y: f32) {
+    let _dragging = INJECTED.lock().move_to(x, y);
     #[cfg(target_os = "windows")]
     windows::inject_mouse_move_abs(x, y);
     #[cfg(target_os = "macos")]
-    macos::inject_mouse_move_abs(x, y);
+    macos::inject_mouse_move_abs(x, y, _dragging);
 }
 
 pub fn park_cursor_center() {
@@ -124,10 +132,19 @@ pub fn set_cursor_hidden(hidden: bool) {
 }
 
 pub fn inject_mouse_button(button: MouseBtn, pressed: bool) {
+    let _click_count = INJECTED.lock().button(button, pressed, Instant::now());
     #[cfg(target_os = "windows")]
     windows::inject_mouse_button(button, pressed);
     #[cfg(target_os = "macos")]
-    macos::inject_mouse_button(button, pressed);
+    macos::inject_mouse_button(button, pressed, _click_count);
+}
+
+/// Releases buttons a remote machine pressed here but never released.
+pub fn release_injected_buttons() {
+    let held = INJECTED.lock().held();
+    for button in held {
+        inject_mouse_button(button, false);
+    }
 }
 
 pub fn inject_mouse_scroll(dx: f32, dy: f32, is_pixel: bool) {
