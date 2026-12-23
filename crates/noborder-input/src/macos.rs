@@ -121,6 +121,30 @@ pub fn get_displays() -> Vec<DisplayInfo> {
         .collect()
 }
 
+static DISPLAY_CHANGES: std::sync::OnceLock<mpsc::UnboundedSender<()>> = std::sync::OnceLock::new();
+
+extern "C" fn display_reconfigured(_display: u32, flags: u32, _user_info: *mut std::ffi::c_void) {
+    const BEGIN_CONFIGURATION: u32 = 1;
+    if flags & BEGIN_CONFIGURATION == 0 {
+        if let Some(tx) = DISPLAY_CHANGES.get() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+pub fn watch_displays(tx: mpsc::UnboundedSender<()>) {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGDisplayRegisterReconfigurationCallback(
+            callback: extern "C" fn(u32, u32, *mut std::ffi::c_void),
+            user_info: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+    if DISPLAY_CHANGES.set(tx).is_ok() {
+        unsafe { CGDisplayRegisterReconfigurationCallback(display_reconfigured, std::ptr::null_mut()) };
+    }
+}
+
 pub fn start_capture(
     swallow_events: Arc<AtomicBool>,
     tx: mpsc::UnboundedSender<LocalInputEvent>,
@@ -268,11 +292,6 @@ pub fn start_capture(
         .map_err(|e| anyhow!("Failed to spawn macOS tap thread: {}", e))?;
 
     Ok(())
-}
-
-pub fn inject_mouse_move_delta(dx: f32, dy: f32) {
-    let (x, y) = *LAST_INJECTED_POS.lock();
-    inject_mouse_move_abs(x as f32 + dx, y as f32 + dy, None);
 }
 
 pub fn inject_mouse_move_abs(x: f32, y: f32, dragging: Option<MouseBtn>) {

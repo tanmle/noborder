@@ -15,6 +15,12 @@ use uuid::Uuid;
 
 pub const MDNS_SERVICE_TYPE: &str = "_noborder._udp.local.";
 pub const BEACON_PORT: u16 = 29484;
+/// How often we announce ourselves while someone is looking at the device list...
+const BEACON_INTERVAL_ACTIVE: Duration = Duration::from_millis(1500);
+/// ...and while the app sits in the tray.
+const BEACON_INTERVAL_IDLE: Duration = Duration::from_secs(5);
+/// A peer is gone once it has missed three idle beacons.
+const PEER_STALE_AFTER: Duration = Duration::from_secs(16);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiscoveredPeer {
@@ -81,6 +87,8 @@ pub struct MdnsDiscovery {
     fullname: Option<String>,
     peers: Arc<RwLock<HashMap<PeerId, (DiscoveredPeer, Instant)>>>,
     stop: Arc<AtomicBool>,
+    active: Arc<AtomicBool>,
+    beacon_thread: Option<std::thread::Thread>,
 }
 
 impl MdnsDiscovery {
@@ -94,15 +102,17 @@ impl MdnsDiscovery {
         let peers: Arc<RwLock<HashMap<PeerId, (DiscoveredPeer, Instant)>>> =
             Arc::new(RwLock::new(HashMap::new()));
         let stop = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicBool::new(false));
 
         // 1. Start UDP LAN Broadcast Beacon (reliable across Windows/macOS even when mDNS is blocked)
-        Self::start_udp_beacon(
+        let beacon_thread = Self::start_udp_beacon(
             self_id,
             self_name.to_string(),
             self_os,
             port,
             Arc::clone(&peers),
             Arc::clone(&stop),
+            Arc::clone(&active),
             on_update.clone(),
         );
 
@@ -127,6 +137,8 @@ impl MdnsDiscovery {
             fullname,
             peers,
             stop,
+            active,
+            beacon_thread,
         })
     }
 
@@ -137,8 +149,9 @@ impl MdnsDiscovery {
         quic_port: u16,
         peers: Arc<RwLock<HashMap<PeerId, (DiscoveredPeer, Instant)>>>,
         stop: Arc<AtomicBool>,
+        active: Arc<AtomicBool>,
         on_update: mpsc::UnboundedSender<Vec<DiscoveredPeer>>,
-    ) {
+    ) -> Option<std::thread::Thread> {
         let beacon = LanBeacon {
             peer_id: self_id.0,
             name: self_name,
@@ -149,7 +162,7 @@ impl MdnsDiscovery {
 
         // Sender thread
         let stop_tx = Arc::clone(&stop);
-        std::thread::Builder::new()
+        let sender = std::thread::Builder::new()
             .name("noborder-beacon-tx".into())
             .spawn(move || {
                 let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else {
@@ -176,10 +189,15 @@ impl MdnsDiscovery {
                             }
                         }
                     }
-                    std::thread::sleep(Duration::from_millis(1500));
+                    std::thread::park_timeout(if active.load(Ordering::Relaxed) {
+                        BEACON_INTERVAL_ACTIVE
+                    } else {
+                        BEACON_INTERVAL_IDLE
+                    });
                 }
             })
-            .ok();
+            .ok()
+            .map(|handle| handle.thread().clone());
 
         // Receiver thread
         let stop_rx = Arc::clone(&stop);
@@ -190,7 +208,7 @@ impl MdnsDiscovery {
                     warn!("Could not bind UDP beacon listener on :{}", BEACON_PORT);
                     return;
                 };
-                let _ = sock.set_read_timeout(Some(Duration::from_millis(1000)));
+                let _ = sock.set_read_timeout(Some(Duration::from_secs(4)));
                 let mut buf = [0u8; 1024];
                 while !stop_rx.load(Ordering::Relaxed) {
                     match sock.recv_from(&mut buf) {
@@ -214,8 +232,7 @@ impl MdnsDiscovery {
                                 .get(&peer_id)
                                 .map_or(true, |(old, _)| old.addr != entry.addr || old.port != entry.port || old.name != entry.name);
                             map.insert(peer_id, (entry, Instant::now()));
-                            // Prune stale peers > 8s
-                            map.retain(|_, (_, ts)| ts.elapsed() < Duration::from_secs(8));
+                            map.retain(|_, (_, ts)| ts.elapsed() < PEER_STALE_AFTER);
                             if changed {
                                 let list: Vec<_> = map.values().map(|(p, _)| p.clone()).collect();
                                 let _ = on_update.send(list);
@@ -224,7 +241,7 @@ impl MdnsDiscovery {
                         Err(_) => {
                             let mut map = peers.write();
                             let before = map.len();
-                            map.retain(|_, (_, ts)| ts.elapsed() < Duration::from_secs(8));
+                            map.retain(|_, (_, ts)| ts.elapsed() < PEER_STALE_AFTER);
                             if map.len() != before {
                                 let list: Vec<_> = map.values().map(|(p, _)| p.clone()).collect();
                                 let _ = on_update.send(list);
@@ -234,6 +251,16 @@ impl MdnsDiscovery {
                 }
             })
             .ok();
+
+        sender
+    }
+
+    /// Announce often while the device list is on screen, rarely otherwise.
+    pub fn set_active(&self, active: bool) {
+        self.active.store(active, Ordering::Relaxed);
+        if let Some(thread) = &self.beacon_thread {
+            thread.unpark();
+        }
     }
 
     fn start_mdns(
@@ -339,6 +366,9 @@ impl MdnsDiscovery {
 impl Drop for MdnsDiscovery {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = &self.beacon_thread {
+            thread.unpark();
+        }
         if let (Some(daemon), Some(fullname)) = (&self.daemon, &self.fullname) {
             if let Err(e) = daemon.unregister(fullname) {
                 warn!("Failed to unregister mDNS service: {}", e);

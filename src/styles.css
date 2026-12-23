@@ -201,6 +201,11 @@ body {
   border-color: rgba(52, 211, 153, 0.3);
 }
 
+.peer-row.drop-target {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
 .peer-meta {
   display: flex;
   flex-direction: column;

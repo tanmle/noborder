@@ -65,6 +65,26 @@ impl InputRouter {
         Some(prev)
     }
 
+    /// Moves control straight to `target` (hotkey), landing mid-screen.
+    pub fn jump_to(&mut self, layout: &VirtualLayout, target: PeerId, now_ms: u64) -> RouteAction {
+        let from = self.active;
+        let Some(node) = layout.node(target).filter(|_| target != from) else {
+            return RouteAction::None;
+        };
+        let (x, y) = node.primary_center();
+        self.active = target;
+        self.last_switch_ms = Some(now_ms);
+        if target == self.self_id {
+            return RouteAction::Return { from, x, y };
+        }
+        self.remote_pos = (x, y);
+        if from == self.self_id {
+            RouteAction::Enter { peer: target, x, y }
+        } else {
+            RouteAction::Hop { from, to: target, x, y }
+        }
+    }
+
     fn cooling(&self, now_ms: u64) -> bool {
         matches!(self.last_switch_ms, Some(t) if now_ms.saturating_sub(t) < self.cooldown_ms)
     }
@@ -290,6 +310,32 @@ mod tests {
         assert_eq!(act, RouteAction::Enter { peer: b_id, x: 960.0, y: 1439.0 - LANDING_INSET });
         let act = r.on_move(&layout, 0.0, 0.0, 0.0, LANDING_INSET + 1.0, false, 2_000);
         assert_eq!(act, RouteAction::Return { from: b_id, x: 960.0, y: LANDING_INSET });
+    }
+
+    #[test]
+    fn hotkey_jumps_enter_hop_and_return_mid_screen() {
+        let mut layout = VirtualLayout::new();
+        let a = make_node("A", 1920.0, 1080.0, 0.0, 0.0);
+        let b = make_node("B", 1920.0, 1080.0, 1920.0, 0.0);
+        let c = make_node("C", 2560.0, 1440.0, -2560.0, 0.0);
+        let (a_id, b_id, c_id) = (a.peer_id, b.peer_id, c.peer_id);
+        layout.nodes.extend([a, b, c]);
+        assert_eq!(layout.switch_order(), vec![c_id, a_id, b_id]);
+
+        let mut r = InputRouter::new(a_id);
+        assert_eq!(r.jump_to(&layout, a_id, 0), RouteAction::None);
+        assert_eq!(r.jump_to(&layout, b_id, 0), RouteAction::Enter { peer: b_id, x: 960.0, y: 540.0 });
+        assert_eq!(
+            r.jump_to(&layout, c_id, 10),
+            RouteAction::Hop { from: b_id, to: c_id, x: 1280.0, y: 720.0 }
+        );
+        // The remote cursor continues from where the jump landed.
+        assert_eq!(
+            r.on_move(&layout, 0.0, 0.0, 5.0, 0.0, false, 1_000),
+            RouteAction::Move { peer: c_id, x: 1285.0, y: 720.0 }
+        );
+        assert_eq!(r.jump_to(&layout, a_id, 2_000), RouteAction::Return { from: c_id, x: 960.0, y: 540.0 });
+        assert!(!r.is_remote());
     }
 
     #[test]

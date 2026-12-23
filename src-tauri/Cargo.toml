@@ -26,4 +26,5 @@ anyhow.workspace = true
 uuid.workspace = true
 parking_lot.workspace = true
 dirs = "5"
+ring = "0.17"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

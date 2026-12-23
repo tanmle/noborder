@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "NoBorder",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "identifier": "app.noborder.kvm",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -12,6 +12,8 @@
   "app": {
     "windows": [
       {
+        "label": "main",
+        "create": false,
         "title": "NoBorder",
         "width": 440,
         "height": 660,

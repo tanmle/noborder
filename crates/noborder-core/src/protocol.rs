@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Bump on any wire-format change; peers with different versions refuse to pair.
-pub const PROTOCOL_VERSION: u16 = 2;
+pub const PROTOCOL_VERSION: u16 = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PeerId(pub Uuid);
@@ -159,26 +159,30 @@ pub enum ControlPacket {
         source_os: OsKind,
     },
     ClipboardText {
-        seq: u64,
         text: String,
     },
     ClipboardImage {
-        seq: u64,
-        width: u32,
-        height: u32,
-        rgba: Vec<u8>,
+        png: Vec<u8>,
     },
+    /// The files of these finished transfers are what the sender has copied.
+    ClipboardFiles {
+        transfer_ids: Vec<Uuid>,
+    },
+    /// Starts a file transfer. Its chunks and `FileEnd` follow on the same stream.
     FileOffer {
         transfer_id: Uuid,
         filename: String,
         size: u64,
-        sha256: [u8; 32],
+        /// Part of a clipboard copy, not a file the user sent explicitly.
+        for_clipboard: bool,
     },
     FileChunk {
         transfer_id: Uuid,
-        offset: u64,
         data: Vec<u8>,
-        is_last: bool,
+    },
+    FileEnd {
+        transfer_id: Uuid,
+        sha256: [u8; 32],
     },
     /// Screen arrangement sync: `(dx, dy)` is the receiver's offset relative to
     /// the sender in the sender's canvas.
@@ -186,12 +190,25 @@ pub enum ControlPacket {
         dx: f32,
         dy: f32,
     },
-    Ping {
-        ts_micros: u64,
+    /// The sender's monitors changed while connected.
+    DisplaysChanged {
+        displays: Vec<DisplayInfo>,
     },
-    Pong {
-        ts_micros: u64,
-    },
+}
+
+impl ControlPacket {
+    /// Clipboard and file payloads: large, and never allowed to delay input.
+    pub fn is_bulk(&self) -> bool {
+        matches!(
+            self,
+            Self::ClipboardText { .. }
+                | Self::ClipboardImage { .. }
+                | Self::ClipboardFiles { .. }
+                | Self::FileOffer { .. }
+                | Self::FileChunk { .. }
+                | Self::FileEnd { .. }
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

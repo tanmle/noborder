@@ -6,6 +6,13 @@ use tauri::{AppHandle, Emitter};
 const REPO_LATEST_RELEASE_URL: &str =
     "https://api.github.com/repos/tanmle/noborder/releases/latest";
 
+/// Ed25519 key that release builds are signed with (`scripts/sign-release.mjs`).
+/// An update is installed only if `<asset>.sig` verifies against it.
+const UPDATE_PUBLIC_KEY: [u8; 32] = [
+    0xbb, 0xe6, 0x34, 0x39, 0x8d, 0x93, 0x15, 0xfa, 0x88, 0x9f, 0x14, 0x6e, 0x36, 0xcd, 0x97, 0x3b,
+    0xf9, 0x23, 0xa9, 0x20, 0xd3, 0x4c, 0x24, 0x6e, 0xbd, 0x03, 0xc9, 0x1d, 0x32, 0x45, 0xba, 0x8a,
+];
+
 #[derive(Debug, Clone, Serialize)]
 pub struct UpdateInfo {
     pub current_version: String,
@@ -14,6 +21,8 @@ pub struct UpdateInfo {
     pub release_url: String,
     pub asset_url: Option<String>,
     pub asset_name: Option<String>,
+    /// Where the asset's signature is published. Without one it cannot be installed.
+    pub signature_url: Option<String>,
     pub release_notes: Option<String>,
     pub message: String,
 }
@@ -61,6 +70,7 @@ pub async fn check_github_release() -> Result<UpdateInfo, String> {
             release_url: "https://github.com/tanmle/noborder/releases".into(),
             asset_url: None,
             asset_name: None,
+            signature_url: None,
             release_notes: None,
             message: "You are on the latest version (no releases published yet).".into(),
         });
@@ -75,6 +85,10 @@ pub async fn check_github_release() -> Result<UpdateInfo, String> {
     let has_update = is_newer_version(&current, &latest);
 
     let asset = pick_platform_asset(&release.assets);
+    let signature = asset.and_then(|asset| {
+        let name = format!("{}.sig", asset.name);
+        release.assets.iter().find(|a| a.name == name)
+    });
     let message = if has_update {
         format!("New version v{} is ready to install!", latest)
     } else {
@@ -88,6 +102,7 @@ pub async fn check_github_release() -> Result<UpdateInfo, String> {
         release_url: release.html_url,
         asset_url: asset.as_ref().map(|a| a.browser_download_url.clone()),
         asset_name: asset.map(|a| a.name.clone()),
+        signature_url: signature.map(|a| a.browser_download_url.clone()),
         release_notes: release.body,
         message,
     })
@@ -97,6 +112,7 @@ pub async fn download_and_install_update(
     app: AppHandle,
     asset_url: String,
     asset_name: String,
+    signature_url: String,
 ) -> Result<(), String> {
     let _ = app.emit(
         "noborder://update-progress",
@@ -123,7 +139,10 @@ pub async fn download_and_install_update(
     }
 
     let total = resp.content_length().unwrap_or(0);
-    let temp_path = std::env::temp_dir().join(&asset_name);
+    let asset_name = std::path::Path::new(&asset_name)
+        .file_name()
+        .ok_or("Invalid update file name")?;
+    let temp_path = std::env::temp_dir().join(asset_name);
     let mut file = std::fs::File::create(&temp_path).map_err(|e| e.to_string())?;
     let mut downloaded: u64 = 0;
 
@@ -144,6 +163,22 @@ pub async fn download_and_install_update(
         );
     }
     drop(file);
+
+    let signature = client
+        .get(&signature_url)
+        .send()
+        .await
+        .and_then(|resp| resp.error_for_status())
+        .map_err(|e| format!("Could not download the update's signature: {}", e))?
+        .text()
+        .await
+        .map_err(|e| e.to_string())?;
+    let installer = std::fs::read(&temp_path).map_err(|e| e.to_string())?;
+    if let Err(e) = verify_signature(&installer, &signature, &UPDATE_PUBLIC_KEY) {
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(e);
+    }
+    drop(installer);
 
     let _ = app.emit(
         "noborder://update-progress",
@@ -227,6 +262,23 @@ fn spawn_installer_and_relaunch(installer_path: &std::path::Path) -> Result<(), 
     Ok(())
 }
 
+/// `signature_hex` is the hex Ed25519 signature of the whole file.
+fn verify_signature(file: &[u8], signature_hex: &str, public_key: &[u8]) -> Result<(), String> {
+    const REFUSED: &str = "The update is not signed by NoBorder's release key, so it was not installed.";
+    let hex = signature_hex.trim();
+    if hex.len() != 128 || !hex.is_ascii() {
+        return Err(REFUSED.into());
+    }
+    let signature: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
+        .collect::<Result<_, _>>()
+        .map_err(|_| REFUSED)?;
+    ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public_key)
+        .verify(file, &signature)
+        .map_err(|_| REFUSED.into())
+}
+
 fn pick_platform_asset(assets: &[GitHubAsset]) -> Option<&GitHubAsset> {
     // Prefer NSIS -setup.exe on Windows (supports /S silent install), fallback to .msi
     #[cfg(target_os = "windows")]
@@ -259,6 +311,22 @@ fn is_newer_version(current: &str, latest: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Made by Node's `crypto.sign` with the release key, as the release script does.
+    const SIGNED_BY_RELEASE_KEY: &str = "e826726342db50562be685c69913223fe6361c8a4a48bbaeefe5da3ffb49e85ceca1a6aca8124087718818cd0e7b5fd142770665f44cf00f20dd171fd4af320f";
+
+    #[test]
+    fn only_files_signed_with_the_release_key_are_accepted() {
+        let file = b"noborder-update-signature-test";
+        assert_eq!(verify_signature(file, SIGNED_BY_RELEASE_KEY, &UPDATE_PUBLIC_KEY), Ok(()));
+        assert_eq!(verify_signature(file, &format!("{SIGNED_BY_RELEASE_KEY}\n"), &UPDATE_PUBLIC_KEY), Ok(()));
+
+        assert!(verify_signature(b"noborder-update-signature-tesT", SIGNED_BY_RELEASE_KEY, &UPDATE_PUBLIC_KEY).is_err());
+        assert!(verify_signature(file, &SIGNED_BY_RELEASE_KEY.replace('e', "f"), &UPDATE_PUBLIC_KEY).is_err());
+        assert!(verify_signature(file, "", &UPDATE_PUBLIC_KEY).is_err());
+        assert!(verify_signature(file, "not hex", &UPDATE_PUBLIC_KEY).is_err());
+        assert!(verify_signature(file, SIGNED_BY_RELEASE_KEY, &[0; 32]).is_err());
+    }
 
     #[test]
     fn semver_comparison_works() {

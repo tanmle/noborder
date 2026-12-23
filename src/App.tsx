@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   AlertTriangle,
   Check,
@@ -86,6 +87,7 @@ interface AppSettings {
   receive_only: boolean;
   auto_connect: boolean;
   launch_at_startup: boolean;
+  switch_hotkeys: boolean;
 }
 
 interface UpdateInfo {
@@ -95,6 +97,7 @@ interface UpdateInfo {
   release_url: string;
   asset_url: string | null;
   asset_name: string | null;
+  signature_url: string | null;
   release_notes: string | null;
   message: string;
 }
@@ -104,7 +107,19 @@ interface UpdateProgress {
   percent: number;
 }
 
+interface FileProgress {
+  transfer_id: string;
+  filename: string;
+  total_bytes: number;
+  transferred_bytes: number;
+  incoming: boolean;
+  completed: boolean;
+  saved_path: string | null;
+  error: string | null;
+}
+
 interface DashboardState {
+  version: string;
   self_id: string;
   self_name: string;
   self_os: "Windows" | "MacOS" | "Linux";
@@ -117,8 +132,10 @@ interface DashboardState {
     nodes: PeerLayoutNode[];
     corner_deadzone_px: number;
   };
+  switch_order: string[];
   discovered: DiscoveredPeer[];
   peers: PeerStatus[];
+  trusted_peer_ids: string[];
   pending_pairs: PendingPair[];
   settings: AppSettings;
 }
@@ -147,6 +164,11 @@ export default function App() {
   } | null>(null);
 
   const [dragScale, setDragScale] = useState(CANVAS_SCALE);
+  const [transfers, setTransfers] = useState<FileProgress[]>([]);
+  const [dropPeerId, setDropPeerId] = useState<string | null>(null);
+  const [fileStatus, setFileStatus] = useState<string | null>(null);
+  const stateRef = useRef<DashboardState | null>(null);
+  stateRef.current = state;
 
   const canvasRef = useRef<HTMLDivElement>(null);
   const [canvasSize, setCanvasSize] = useState({ width: 380, height: 122 });
@@ -167,11 +189,50 @@ export default function App() {
         setUpdateProgress(e.payload);
       }
     );
+    const unlistenFiles = listen<FileProgress>("noborder://file-progress", (e) => {
+      setTransfers((prev) =>
+        [e.payload, ...prev.filter((t) => t.transfer_id !== e.payload.transfer_id)].slice(0, 4)
+      );
+    });
+
+    // Files go to the device row they are dropped on, or to the only connected device.
+    const peerAt = (pos: { x: number; y: number }) => {
+      const connected = stateRef.current?.peers ?? [];
+      const row = document
+        .elementFromPoint(pos.x / window.devicePixelRatio, pos.y / window.devicePixelRatio)
+        ?.closest("[data-peer-id]");
+      const id = row?.getAttribute("data-peer-id");
+      if (id && connected.some((p) => p.peer_id === id)) return id;
+      return connected.length === 1 ? connected[0].peer_id : null;
+    };
+    const unlistenDrop = getCurrentWebview().onDragDropEvent((e) => {
+      const drag = e.payload;
+      if (drag.type === "leave") {
+        setDropPeerId(null);
+      } else if (drag.type !== "drop") {
+        setDropPeerId(peerAt(drag.position));
+      } else {
+        const peerId = peerAt(drag.position);
+        setDropPeerId(null);
+        if (!peerId) {
+          setFileStatus("Drop files on a connected device to send them.");
+          return;
+        }
+        setFileStatus(null);
+        for (const filePath of drag.paths) {
+          invoke("send_file_to_peer", { peerId, filePath }).catch((err) =>
+            setFileStatus(String(err))
+          );
+        }
+      }
+    });
     return () => {
       window.clearInterval(timer);
       window.removeEventListener("focus", refresh);
       unlistenState.then((fn) => fn());
       unlistenProg.then((fn) => fn());
+      unlistenFiles.then((fn) => fn());
+      unlistenDrop.then((fn) => fn());
     };
   }, []);
 
@@ -216,6 +277,11 @@ export default function App() {
 
   async function handleDisconnect(peerId: string) {
     const updated = await invoke<DashboardState>("disconnect_peer", { peerId });
+    setState(updated);
+  }
+
+  async function handleForget(peerId: string) {
+    const updated = await invoke<DashboardState>("forget_peer", { peerId });
     setState(updated);
   }
 
@@ -274,13 +340,14 @@ export default function App() {
   }
 
   async function handleInstallUpdate() {
-    if (!updateInfo?.asset_url || !updateInfo?.asset_name) return;
+    if (!updateInfo?.asset_url || !updateInfo.asset_name || !updateInfo.signature_url) return;
     setInstallingUpdate(true);
     setUpdateError(null);
     try {
       await invoke("install_update", {
         assetUrl: updateInfo.asset_url,
         assetName: updateInfo.asset_name,
+        signatureUrl: updateInfo.signature_url,
       });
     } catch (err) {
       setUpdateError(String(err));
@@ -495,6 +562,7 @@ export default function App() {
                 const top = originY + b.minY * scale;
                 const isSelf = node.peer_id === state.self_id;
                 const isActive = node.peer_id === state.active_peer_id;
+                const hotkey = state.switch_order.indexOf(node.peer_id) + 1;
 
                 return (
                   <div
@@ -519,6 +587,9 @@ export default function App() {
                     <span style={{ fontSize: 10, color: "var(--muted)" }}>
                       {Math.round(totalW)}×{Math.round(totalH)}
                       {node.displays.length > 1 ? ` · ${node.displays.length}m` : ""}
+                      {state.settings.switch_hotkeys && hotkey >= 1 && hotkey <= 9
+                        ? ` · F${hotkey}`
+                        : ""}
                     </span>
                   </div>
                 );
@@ -602,7 +673,10 @@ export default function App() {
               {devices.map((d) => (
                 <div
                   key={d.peer_id}
-                  className={`peer-row ${d.connected ? "connected" : ""}`}
+                  data-peer-id={d.peer_id}
+                  className={`peer-row ${d.connected ? "connected" : ""} ${
+                    dropPeerId === d.peer_id ? "drop-target" : ""
+                  }`}
                 >
                   <div className="peer-meta" style={{ flex: 1, marginRight: 8 }}>
                     {editingPeerId === d.peer_id ? (
@@ -656,14 +730,25 @@ export default function App() {
                       Disconnect
                     </button>
                   ) : (
-                    d.connectAddr && (
-                      <button
-                        className="btn btn-primary"
-                        onClick={() => handlePair(d.connectAddr!)}
-                      >
-                        Connect
-                      </button>
-                    )
+                    <div style={{ display: "flex", gap: 6 }}>
+                      {state.trusted_peer_ids.includes(d.peer_id) && (
+                        <button
+                          className="btn"
+                          title="Unpair: this device will need approval or the PIN again"
+                          onClick={() => handleForget(d.peer_id)}
+                        >
+                          Forget
+                        </button>
+                      )}
+                      {d.connectAddr && (
+                        <button
+                          className="btn btn-primary"
+                          onClick={() => handlePair(d.connectAddr!)}
+                        >
+                          Connect
+                        </button>
+                      )}
+                    </div>
                   )}
                 </div>
               ))}
@@ -671,13 +756,36 @@ export default function App() {
           )}
 
           {pairStatus && <div className="peer-sub">{pairStatus}</div>}
+          {state.peers.length > 0 && transfers.length === 0 && !fileStatus && (
+            <div className="peer-sub">Drop files on a connected device to send them.</div>
+          )}
+          {fileStatus && (
+            <div className="peer-sub" style={{ color: "var(--danger)" }}>
+              {fileStatus}
+            </div>
+          )}
+          {transfers.map((t) => (
+            <div key={t.transfer_id} className="peer-sub" title={t.saved_path ?? undefined}>
+              {t.incoming ? "↓" : "↑"} {t.filename}
+              {" · "}
+              {t.error ? (
+                <span style={{ color: "var(--danger)" }}>{t.error}</span>
+              ) : !t.completed ? (
+                `${Math.floor((t.transferred_bytes / Math.max(1, t.total_bytes)) * 100)}%`
+              ) : t.incoming ? (
+                "saved to Downloads/NoBorder"
+              ) : (
+                "sent"
+              )}
+            </div>
+          ))}
         </div>
 
         {/* Quick Toggles */}
         <div className="card">
           <div className="card-title">
             <span>Controls &amp; Safety</span>
-            <span className="peer-sub">Ctrl+Alt+Esc to return</span>
+            <span className="peer-sub">Ctrl+Alt+Esc returns home</span>
           </div>
           <label className="toggle-row">
             <span>Launch at Startup (Tray)</span>
@@ -701,6 +809,14 @@ export default function App() {
               type="checkbox"
               checked={state.settings.receive_only}
               onChange={(e) => handleToggleSetting("receive_only", e.target.checked)}
+            />
+          </label>
+          <label className="toggle-row">
+            <span>Ctrl+Alt+F1…F9 Jumps to a Screen</span>
+            <input
+              type="checkbox"
+              checked={state.settings.switch_hotkeys}
+              onChange={(e) => handleToggleSetting("switch_hotkeys", e.target.checked)}
             />
           </label>
           <label className="toggle-row">
@@ -759,13 +875,13 @@ export default function App() {
 
       {/* Compact Footer */}
       <footer className="compact-footer">
-        <span>v0.4.0 · Tray-first</span>
+        <span>v{state.version}</span>
         <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
           {updateInfo && !updateInfo.has_update && (
             <span style={{ color: "var(--ok)" }}>Up to date</span>
           )}
           {updateInfo?.has_update ? (
-            updateInfo.asset_url ? (
+            updateInfo.asset_url && updateInfo.signature_url ? (
               <button
                 className="btn btn-primary"
                 onClick={handleInstallUpdate}

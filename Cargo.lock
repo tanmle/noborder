@@ -1379,12 +1379,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea"
 
 [[package]]
-name = "hex"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
-
-[[package]]
 name = "html5ever"
 version = "0.40.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2078,7 +2072,7 @@ checksum = "650eef8c711430f1a879fdd01d4745a7deea475becfb90269c06775983bbf086"
 
 [[package]]
 name = "noborder"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "dirs 5.0.1",
@@ -2088,6 +2082,7 @@ dependencies = [
  "noborder-net",
  "parking_lot",
  "reqwest 0.12.28",
+ "ring",
  "serde",
  "serde_json",
  "tauri",
@@ -2100,25 +2095,24 @@ dependencies = [
 
 [[package]]
 name = "noborder-clipboard"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "arboard",
- "bytes",
- "hex",
  "noborder-core",
+ "objc2-app-kit",
  "parking_lot",
+ "png",
  "serde",
  "sha2 0.10.9",
- "thiserror 2.0.21",
- "tokio",
  "tracing",
  "uuid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]
 name = "noborder-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bincode",
  "bytes",
@@ -2129,7 +2123,7 @@ dependencies = [
 
 [[package]]
 name = "noborder-input"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "core-foundation",
@@ -2149,12 +2143,11 @@ dependencies = [
 
 [[package]]
 name = "noborder-net"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "bincode",
  "bytes",
- "hex",
  "if-addrs",
  "mdns-sd",
  "noborder-core",

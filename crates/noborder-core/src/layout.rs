@@ -41,6 +41,15 @@ impl PeerLayoutNode {
         (min_x, min_y, max_x, max_y)
     }
 
+    /// Centre of the primary display, in local (OS) coordinates.
+    pub fn primary_center(&self) -> (f32, f32) {
+        self.displays
+            .iter()
+            .find(|d| d.is_primary)
+            .or(self.displays.first())
+            .map_or((960.0, 540.0), |d| (d.x + d.width / 2.0, d.y + d.height / 2.0))
+    }
+
     /// Returns `(display_index, (x0, y0, x1, y1))` in local coordinates for the
     /// display containing `(local_x, local_y)`, or the nearest display if outside.
     fn display_at(&self, local_x: f32, local_y: f32) -> (usize, (f32, f32, f32, f32)) {
@@ -159,6 +168,13 @@ impl VirtualLayout {
             placed.offset_y = top_y - rel_min_y;
         }
         self.nodes.push(placed);
+    }
+
+    /// Machines from left to right (then top to bottom): the order hotkeys count in.
+    pub fn switch_order(&self) -> Vec<PeerId> {
+        let mut nodes: Vec<_> = self.nodes.iter().map(|n| (n.bounds(), n.peer_id)).collect();
+        nodes.sort_by(|(a, _), (b, _)| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        nodes.into_iter().map(|(_, id)| id).collect()
     }
 
     pub fn remove_node(&mut self, peer_id: PeerId) {

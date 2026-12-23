@@ -1,0 +1,558 @@
+//! Two or more whole machines in one process: real networking over loopback,
+//! with the operating system replaced by [`FakeOs`].
+
+use std::future::Future;
+
+use noborder_core::{DisplayInfo, Modifiers};
+
+use super::*;
+
+#[derive(Debug, Clone, PartialEq)]
+enum Injected {
+    Move(f32, f32),
+    Button(MouseBtn, bool),
+    Scroll,
+    Key(KeyCode, bool),
+    ReleaseModifiers,
+    ReleaseButtons,
+    Park,
+}
+
+struct Capture {
+    swallow: Arc<AtomicBool>,
+    tx: mpsc::UnboundedSender<LocalInputEvent>,
+}
+
+#[derive(Default)]
+struct FakeOs {
+    displays: Mutex<Vec<DisplayInfo>>,
+    display_watch: Mutex<Option<mpsc::UnboundedSender<()>>>,
+    capture: Mutex<Option<Capture>>,
+    captures_started: AtomicU32,
+    injected: Mutex<Vec<Injected>>,
+    clipboard: Mutex<(u64, Option<ClipboardContent>)>,
+    locked: AtomicBool,
+}
+
+fn display(id: u32, x: f32, is_primary: bool) -> DisplayInfo {
+    DisplayInfo {
+        id,
+        name: format!("Display {id}"),
+        x,
+        y: 0.0,
+        width: 1920.0,
+        height: 1080.0,
+        scale_factor: 1.0,
+        is_primary,
+    }
+}
+
+impl Platform for FakeOs {
+    fn displays(&self) -> Vec<DisplayInfo> {
+        self.displays.lock().clone()
+    }
+    fn watch_displays(&self, tx: mpsc::UnboundedSender<()>) {
+        *self.display_watch.lock() = Some(tx);
+    }
+    fn has_input_permissions(&self) -> bool {
+        true
+    }
+    fn is_screen_locked(&self) -> bool {
+        self.locked.load(Ordering::Relaxed)
+    }
+    fn start_capture(
+        &self,
+        swallow: Arc<AtomicBool>,
+        tx: mpsc::UnboundedSender<LocalInputEvent>,
+    ) -> Result<()> {
+        self.captures_started.fetch_add(1, Ordering::Relaxed);
+        *self.capture.lock() = Some(Capture { swallow, tx });
+        Ok(())
+    }
+    fn stop_capture(&self) {
+        *self.capture.lock() = None;
+    }
+    fn park_cursor(&self) {
+        self.injected.lock().push(Injected::Park);
+    }
+    fn move_cursor(&self, x: f32, y: f32) {
+        self.injected.lock().push(Injected::Move(x, y));
+    }
+    fn mouse_button(&self, button: MouseBtn, pressed: bool) {
+        self.injected.lock().push(Injected::Button(button, pressed));
+    }
+    fn scroll(&self, _dx: f32, _dy: f32, _is_pixel: bool) {
+        self.injected.lock().push(Injected::Scroll);
+    }
+    fn key(&self, key: KeyCode, pressed: bool, _modifiers: Modifiers) {
+        self.injected.lock().push(Injected::Key(key, pressed));
+    }
+    fn release_modifiers(&self) {
+        self.injected.lock().push(Injected::ReleaseModifiers);
+    }
+    fn release_buttons(&self) {
+        self.injected.lock().push(Injected::ReleaseButtons);
+    }
+    fn clipboard_change_count(&self) -> u64 {
+        self.clipboard.lock().0
+    }
+    fn read_clipboard(&self) -> Option<ClipboardContent> {
+        self.clipboard.lock().1.clone()
+    }
+    fn write_clipboard(&self, content: ClipboardContent) -> Result<()> {
+        self.copy(content);
+        Ok(())
+    }
+    fn set_autostart(&self, _enabled: bool) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+impl FakeOs {
+    /// What the user (or a remote machine) puts on the clipboard.
+    fn copy(&self, content: ClipboardContent) {
+        let mut clipboard = self.clipboard.lock();
+        *clipboard = (clipboard.0 + 1, Some(content));
+    }
+
+    fn clipboard(&self) -> Option<ClipboardContent> {
+        self.clipboard.lock().1.clone()
+    }
+
+    fn injected(&self) -> Vec<Injected> {
+        self.injected.lock().clone()
+    }
+
+    fn got(&self, wanted: Injected) -> bool {
+        self.injected.lock().contains(&wanted)
+    }
+
+    /// Whether local input is being withheld from this machine's own apps.
+    fn swallowing(&self) -> bool {
+        self.capture
+            .lock()
+            .as_ref()
+            .is_some_and(|c| c.swallow.load(Ordering::Relaxed))
+    }
+}
+
+struct Machine {
+    coord: Arc<Coordinator>,
+    os: Arc<FakeOs>,
+    dir: PathBuf,
+    transfers: Arc<Mutex<Vec<FileTransferProgress>>>,
+}
+
+impl Machine {
+    async fn start_in(dir: PathBuf) -> Self {
+        let os = Arc::new(FakeOs::default());
+        *os.displays.lock() = vec![display(1, 0.0, true)];
+        let transfers = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&transfers);
+        let coord = Coordinator::init(Config {
+            state_dir: dir.join("state"),
+            download_dir: dir.join("downloads"),
+            clipboard_dir: dir.join("clipboard"),
+            port: 0,
+            discovery: false,
+            platform: os.clone(),
+            on_ui_event: Box::new(move |event| {
+                if let UiEvent::FileProgress(progress) = event {
+                    seen.lock().push(progress);
+                }
+            }),
+        })
+        .await
+        .unwrap();
+        Self { coord, os, dir, transfers }
+    }
+
+    async fn start() -> Self {
+        Self::start_in(std::env::temp_dir().join(format!("noborder-e2e-{}", Uuid::new_v4()))).await
+    }
+
+    fn id(&self) -> PeerId {
+        self.coord.self_id
+    }
+
+    fn addr(&self) -> SocketAddr {
+        format!("127.0.0.1:{}", self.coord.port()).parse().unwrap()
+    }
+
+    fn input(&self, event: LocalInputEvent) {
+        let capture = self.os.capture.lock();
+        capture.as_ref().expect("capture is running").tx.send(event).unwrap();
+    }
+
+    fn mouse(&self, x: f32, y: f32, dx: f32, dy: f32) {
+        self.input(LocalInputEvent::MouseMove { x, y, dx, dy });
+    }
+
+    fn key(&self, key: KeyCode, pressed: bool, modifiers: Modifiers) {
+        self.input(LocalInputEvent::Key { key, pressed, modifiers });
+    }
+
+    fn controls(&self, other: &Machine) -> bool {
+        self.coord.snapshot().active_peer_id == other.id().0.to_string()
+    }
+
+    fn file(&self, name: &str, content: &[u8]) -> PathBuf {
+        let path = self.dir.join(name);
+        std::fs::write(&path, content).unwrap();
+        path
+    }
+}
+
+impl Drop for Machine {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+async fn eventually(what: &str, condition: impl Fn() -> bool) {
+    for _ in 0..500 {
+        if condition() {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    panic!("timed out waiting for: {what}");
+}
+
+/// Lets anything wrongly in flight arrive before a "this did not happen" check.
+async fn settle() {
+    tokio::time::sleep(Duration::from_millis(300)).await;
+}
+
+/// Pairs with B's PIN and puts B to the right of A on both machines.
+async fn pair(a: &Machine, b: &Machine) {
+    a.coord.pair_with_peer(b.addr(), Some(b.coord.pin())).await.unwrap();
+    eventually("both machines to see each other", || {
+        a.coord.snapshot().peers.len() == 1 && b.coord.snapshot().peers.len() == 1
+    })
+    .await;
+    a.coord.arrange_layout();
+    eventually("B to learn it sits right of A", || {
+        b.coord.layout.read().peer_delta(b.id(), a.id()) == Some((-1920.0, 0.0))
+    })
+    .await;
+}
+
+/// Pushes A's cursor through its right edge onto B. Also outlasts the router's
+/// cooldown between two switches.
+async fn cross_to(a: &Machine, b: &Machine) {
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    a.mouse(1919.0, 540.0, 4.0, 0.0);
+    eventually("A to take control of B", || a.controls(b) && a.os.swallowing()).await;
+}
+
+async fn come_home(a: &Machine) {
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    a.mouse(0.0, 0.0, -5000.0, 0.0);
+    eventually("A to come home", || !a.os.swallowing()).await;
+}
+
+fn run<F: Future<Output = ()>>(test: F) {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(test);
+}
+
+const NO_MODS: Modifiers = Modifiers { shift: false, ctrl: false, alt: false, meta: false };
+const CTRL_ALT: Modifiers = Modifiers { shift: false, ctrl: true, alt: true, meta: false };
+
+#[test]
+fn mouse_and_keyboard_follow_the_cursor_to_the_other_machine_and_back() {
+    run(async {
+        let (a, b) = (Machine::start().await, Machine::start().await);
+        pair(&a, &b).await;
+
+        cross_to(&a, &b).await;
+        eventually("B's cursor to land at its left edge", || b.os.got(Injected::Move(16.0, 540.0))).await;
+        assert!(a.os.got(Injected::Park));
+
+        a.key(KeyCode::KeyA, true, NO_MODS);
+        a.input(LocalInputEvent::MouseButton { button: MouseBtn::Left, pressed: true });
+        a.input(LocalInputEvent::MouseButton { button: MouseBtn::Left, pressed: false });
+        a.mouse(0.0, 0.0, 100.0, -40.0);
+        a.input(LocalInputEvent::MouseScroll { dx: 0.0, dy: 1.0, is_pixel: false });
+        eventually("B to receive the scroll", || b.os.got(Injected::Scroll)).await;
+        let on_b = b.os.injected();
+        for wanted in [
+            Injected::Key(KeyCode::KeyA, true),
+            Injected::Button(MouseBtn::Left, true),
+            Injected::Button(MouseBtn::Left, false),
+            Injected::Move(116.0, 500.0),
+        ] {
+            assert!(on_b.contains(&wanted), "{wanted:?} missing from {on_b:?}");
+        }
+
+        come_home(&a).await;
+        assert!(a.os.got(Injected::Move(1903.0, 500.0)));
+        a.key(KeyCode::KeyB, true, NO_MODS);
+        settle().await;
+        assert!(!b.os.got(Injected::Key(KeyCode::KeyB, true)), "keys typed at home leaked to B");
+    });
+}
+
+#[test]
+fn only_what_was_copied_after_connecting_follows_the_cursor() {
+    run(async {
+        let (a, b) = (Machine::start().await, Machine::start().await);
+        a.os.copy(ClipboardContent::Text("copied before pairing".into()));
+        pair(&a, &b).await;
+
+        cross_to(&a, &b).await;
+        a.key(KeyCode::KeyA, true, NO_MODS);
+        eventually("B to receive the key", || b.os.got(Injected::Key(KeyCode::KeyA, true))).await;
+        settle().await;
+        assert_eq!(b.os.clipboard(), None);
+
+        b.os.copy(ClipboardContent::Text("from B".into()));
+        come_home(&a).await;
+        eventually("B's clipboard to follow the cursor home", || {
+            a.os.clipboard() == Some(ClipboardContent::Text("from B".into()))
+        })
+        .await;
+
+        let image = ClipboardContent::Image { width: 2, height: 1, rgba: vec![1, 2, 3, 255, 9, 8, 7, 255] };
+        a.os.copy(image.clone());
+        cross_to(&a, &b).await;
+        eventually("A's image to reach B", || b.os.clipboard() == Some(image.clone())).await;
+    });
+}
+
+#[test]
+fn clipboard_stays_put_when_sync_is_off() {
+    run(async {
+        let (a, b) = (Machine::start().await, Machine::start().await);
+        pair(&a, &b).await;
+        let mut settings = a.coord.snapshot().settings;
+        settings.sync_clipboard = false;
+        a.coord.update_settings(settings);
+
+        a.os.copy(ClipboardContent::Text("private".into()));
+        cross_to(&a, &b).await;
+        b.os.copy(ClipboardContent::Text("from B".into()));
+        come_home(&a).await;
+        settle().await;
+        assert_eq!(b.os.clipboard(), Some(ClipboardContent::Text("from B".into())));
+        assert_eq!(a.os.clipboard(), Some(ClipboardContent::Text("private".into())));
+    });
+}
+
+#[test]
+fn copied_files_can_be_pasted_on_the_other_machine() {
+    run(async {
+        let (a, b) = (Machine::start().await, Machine::start().await);
+        pair(&a, &b).await;
+        let content: Vec<u8> = (0..700_000).map(|i| (i % 251) as u8).collect();
+        let files = vec![a.file("report.pdf", &content), a.file("notes.txt", b"hello")];
+        a.os.copy(ClipboardContent::Files(files));
+
+        cross_to(&a, &b).await;
+        eventually("B's clipboard to hold the files", || {
+            matches!(b.os.clipboard(), Some(ClipboardContent::Files(f)) if f.len() == 2)
+        })
+        .await;
+        let Some(ClipboardContent::Files(received)) = b.os.clipboard() else { unreachable!() };
+        assert_eq!(received[0].file_name().unwrap(), "report.pdf");
+        assert_eq!(std::fs::read(&received[0]).unwrap(), content);
+        assert_eq!(std::fs::read(&received[1]).unwrap(), b"hello");
+        assert!(!b.dir.join("downloads").exists(), "clipboard files don't belong in Downloads");
+        assert!(b.transfers.lock().is_empty());
+    });
+}
+
+#[test]
+fn a_sent_file_lands_in_the_other_machines_downloads() {
+    run(async {
+        let (a, b) = (Machine::start().await, Machine::start().await);
+        pair(&a, &b).await;
+        let content: Vec<u8> = (0..5_000_000).map(|i| (i % 253) as u8).collect();
+
+        a.coord.send_file(b.id(), a.file("holiday.mp4", &content)).await.unwrap();
+        eventually("B to finish receiving", || b.transfers.lock().iter().any(|t| t.completed)).await;
+
+        let done = b.transfers.lock().last().cloned().unwrap();
+        assert_eq!(done.error, None);
+        assert_eq!(PathBuf::from(done.saved_path.unwrap()), b.dir.join("downloads").join("holiday.mp4"));
+        assert_eq!(std::fs::read(b.dir.join("downloads").join("holiday.mp4")).unwrap(), content);
+        assert!(b.transfers.lock().len() > 1, "progress was reported along the way");
+        let sent = a.transfers.lock().last().cloned().unwrap();
+        assert!(sent.completed && !sent.incoming && sent.transferred_bytes == content.len() as u64);
+    });
+}
+
+#[test]
+fn hotkeys_jump_between_machines() {
+    run(async {
+        let (a, b) = (Machine::start().await, Machine::start().await);
+        pair(&a, &b).await;
+
+        a.key(KeyCode::F2, true, CTRL_ALT);
+        eventually("A to jump to B", || a.controls(&b) && a.os.swallowing()).await;
+        eventually("B's cursor to appear mid-screen", || b.os.got(Injected::Move(960.0, 540.0))).await;
+
+        a.key(KeyCode::F1, true, CTRL_ALT);
+        eventually("A to jump home", || !a.os.swallowing()).await;
+        assert!(a.os.got(Injected::Move(960.0, 540.0)));
+        settle().await;
+        let on_b = b.os.injected();
+        assert!(!on_b.iter().any(|i| matches!(i, Injected::Key(KeyCode::F1 | KeyCode::F2, _))), "{on_b:?}");
+
+        let mut settings = a.coord.snapshot().settings;
+        settings.switch_hotkeys = false;
+        a.coord.update_settings(settings);
+        a.key(KeyCode::F2, true, CTRL_ALT);
+        settle().await;
+        assert!(!a.controls(&b));
+    });
+}
+
+#[test]
+fn safe_mode_stops_capturing_and_coming_back_captures_once() {
+    run(async {
+        let (a, b) = (Machine::start().await, Machine::start().await);
+        pair(&a, &b).await;
+        cross_to(&a, &b).await;
+
+        let mut settings = a.coord.snapshot().settings;
+        settings.receive_only = true;
+        a.coord.update_settings(settings.clone());
+        assert!(a.os.capture.lock().is_none());
+        assert!(!a.controls(&b));
+
+        settings.receive_only = false;
+        a.coord.update_settings(settings.clone());
+        a.coord.update_settings(settings);
+        assert_eq!(a.os.captures_started.load(Ordering::Relaxed), 2);
+        cross_to(&a, &b).await;
+    });
+}
+
+#[test]
+fn keys_and_buttons_are_released_when_the_controlling_machine_disconnects() {
+    run(async {
+        let (a, b) = (Machine::start().await, Machine::start().await);
+        pair(&a, &b).await;
+        cross_to(&a, &b).await;
+        a.key(KeyCode::ShiftLeft, true, NO_MODS);
+        eventually("B to hold Shift", || b.os.got(Injected::Key(KeyCode::ShiftLeft, true))).await;
+
+        a.coord.disconnect_peer(b.id());
+        eventually("B to let go of everything", || {
+            let on_b = b.os.injected();
+            let held = on_b.iter().rposition(|i| *i == Injected::Key(KeyCode::ShiftLeft, true)).unwrap();
+            on_b[held..].contains(&Injected::ReleaseModifiers) && on_b[held..].contains(&Injected::ReleaseButtons)
+        })
+        .await;
+        assert!(!a.os.swallowing());
+        eventually("both to drop the connection", || {
+            a.coord.snapshot().peers.is_empty() && b.coord.snapshot().peers.is_empty()
+        })
+        .await;
+    });
+}
+
+#[test]
+fn locking_this_machine_brings_the_cursor_home() {
+    run(async {
+        let (a, b) = (Machine::start().await, Machine::start().await);
+        pair(&a, &b).await;
+        cross_to(&a, &b).await;
+        a.os.locked.store(true, Ordering::Relaxed);
+        eventually("A to come home", || !a.os.swallowing() && !a.controls(&b)).await;
+    });
+}
+
+#[test]
+fn a_monitor_plugged_in_while_connected_shows_up_on_the_other_machine() {
+    run(async {
+        let (a, b) = (Machine::start().await, Machine::start().await);
+        pair(&a, &b).await;
+        let displays_of_b = || {
+            let layout = a.coord.snapshot().layout;
+            layout.node(b.id()).map_or(0, |n| n.displays.len())
+        };
+        assert_eq!(displays_of_b(), 1);
+
+        *b.os.displays.lock() = vec![display(1, 0.0, true), display(2, 1920.0, false)];
+        b.os.display_watch.lock().as_ref().unwrap().send(()).unwrap();
+        eventually("A to see B's second monitor", || displays_of_b() == 2).await;
+    });
+}
+
+#[test]
+fn a_restarted_machine_is_still_paired_and_strangers_need_approval() {
+    run(async {
+        let (a, b) = (Machine::start().await, Machine::start().await);
+        pair(&a, &b).await;
+
+        // A second start from A's folder is A after a restart: same identity.
+        let restarted = Machine::start_in(a.dir.clone()).await;
+        assert_eq!(restarted.id(), a.id());
+        restarted.coord.pair_with_peer(b.addr(), None).await.unwrap();
+        assert!(b.coord.snapshot().pending_pairs.is_empty());
+
+        let stranger = Arc::new(Machine::start().await);
+        let asking = Arc::clone(&stranger);
+        let addr = b.addr();
+        let attempt = tokio::spawn(async move { asking.coord.pair_with_peer(addr, None).await });
+        eventually("B to be asked", || b.coord.snapshot().pending_pairs.len() == 1).await;
+        b.coord.respond_to_pair(stranger.id(), false);
+        assert!(attempt.await.unwrap().is_err());
+
+        b.coord.forget_peer(a.id());
+        assert!(!b.coord.snapshot().trusted_peer_ids.contains(&a.id().0.to_string()));
+    });
+}
+
+#[test]
+fn settings_survive_a_restart() {
+    let path = std::env::temp_dir().join(format!("noborder-state-{}.json", Uuid::new_v4()));
+    let mut saved = load_persisted_state(&path);
+    saved.settings.receive_only = !saved.settings.receive_only;
+    saved.settings.swap_cmd_ctrl = false;
+    saved.settings.sync_clipboard = false;
+    saved.settings.lock_to_current_screen = true;
+    saved.trusted.insert(Uuid::new_v4(), [7; 32]);
+    saved.layout_offsets.insert(Uuid::new_v4(), (1.5, -2.0));
+    std::fs::write(&path, serde_json::to_string(&saved).unwrap()).unwrap();
+
+    let loaded = load_persisted_state(&path);
+    std::fs::remove_file(&path).unwrap();
+    assert_eq!(loaded.settings.receive_only, saved.settings.receive_only);
+    assert!(!loaded.settings.swap_cmd_ctrl && !loaded.settings.sync_clipboard);
+    assert!(loaded.settings.lock_to_current_screen);
+    assert_eq!(loaded.self_id, saved.self_id);
+    assert_eq!(loaded.trusted, saved.trusted);
+    assert_eq!(loaded.layout_offsets, saved.layout_offsets);
+}
+
+#[test]
+fn state_file_from_v0_4_0_keeps_identity_and_settings_but_must_pair_again() {
+    let (id, peer) = (Uuid::new_v4(), Uuid::new_v4());
+    let path = std::env::temp_dir().join(format!("noborder-state-{}.json", Uuid::new_v4()));
+    std::fs::write(
+        &path,
+        format!(
+            r#"{{"self_id":"{id}","trusted_peers":["{peer}"],"receive_only":true,"auto_connect":true,
+                "aliases":{{"{id}":"Desk"}},"layout_offsets":{{"{peer}":[1920.0,0.0]}}}}"#
+        ),
+    )
+    .unwrap();
+    let loaded = load_persisted_state(&path);
+    std::fs::remove_file(&path).unwrap();
+
+    assert_eq!(loaded.self_id, id);
+    assert!(loaded.settings.receive_only && loaded.settings.auto_connect);
+    assert!(loaded.settings.swap_cmd_ctrl && loaded.settings.switch_hotkeys);
+    assert_eq!(loaded.settings.device_name, "Desk");
+    assert_eq!(loaded.layout_offsets[&peer], (1920.0, 0.0));
+    // v0.4.0 trusted a bare peer id, which anyone on the LAN could claim.
+    assert!(loaded.trusted.is_empty());
+}

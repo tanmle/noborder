@@ -174,7 +174,6 @@ pub fn start_capture(
 
             UnhookWindowsHookEx(mouse_hook);
             UnhookWindowsHookEx(kbd_hook);
-            set_cursor_hidden(false);
         })
         .map_err(|e| anyhow!("Failed to spawn Windows hook thread: {}", e))?;
 
@@ -358,41 +357,82 @@ unsafe extern "system" fn kbd_hook_proc(code: i32, wparam: WPARAM, lparam: LPARA
     CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam)
 }
 
-pub fn inject_mouse_move_delta(dx: f32, dy: f32) {
-    let idx = dx.round() as i32;
-    let idy = dy.round() as i32;
-    if idx == 0 && idy == 0 {
+/// Parks the cursor on the last pixel of the rightmost monitor, where only one
+/// pixel of the arrow shows. The hook swallows local motion while we control
+/// another machine, so it stays there, and the hook still reports motion past
+/// the screen edge, so no movement is lost. Changing the system cursor instead
+/// (`SPI_SETCURSORS`) broadcasts to every window and stalls input for 100ms+.
+pub fn park_cursor() {
+    let displays = get_displays();
+    let Some(rightmost) = displays
+        .iter()
+        .max_by(|a, b| (a.x + a.width).total_cmp(&(b.x + b.width)))
+    else {
+        return;
+    };
+    inject_mouse_move_abs(
+        rightmost.x + rightmost.width - 1.0,
+        rightmost.y + rightmost.height - 1.0,
+    );
+}
+
+static DISPLAY_CHANGES: OnceLock<mpsc::UnboundedSender<()>> = OnceLock::new();
+const DISPLAY_WATCHER_CLASS: &str = "NoBorderDisplayWatcher";
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+unsafe extern "system" fn display_watcher_proc(
+    hwnd: windows_sys::Win32::Foundation::HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_DISPLAYCHANGE {
+        if let Some(tx) = DISPLAY_CHANGES.get() {
+            let _ = tx.send(());
+        }
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+pub fn watch_displays(tx: mpsc::UnboundedSender<()>) {
+    if DISPLAY_CHANGES.set(tx).is_err() {
         return;
     }
-    unsafe {
-        let input = INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx: idx,
-                    dy: idy,
-                    mouseData: 0,
-                    dwFlags: MOUSEEVENTF_MOVE,
-                    time: 0,
-                    dwExtraInfo: NOBORDER_EVENT_TAG,
-                },
-            },
-        };
-        SendInput(1, &input, size_of::<INPUT>() as i32);
-    }
-}
-
-pub fn set_cursor_hidden(_hidden: bool) {
-    // Intentionally a no-op: SPI_SETCURSORS broadcasts WM_SETTINGCHANGE to all
-    // Windows top-level windows and can stall the input loop for 100ms+.
-}
-
-pub fn park_cursor_center() {
-    unsafe {
-        let cx = GetSystemMetrics(SM_CXSCREEN) / 2;
-        let cy = GetSystemMetrics(SM_CYSCREEN) / 2;
-        inject_mouse_move_abs(cx as f32, cy as f32);
-    }
+    let _ = std::thread::Builder::new()
+        .name("noborder-displays".into())
+        .spawn(|| unsafe {
+            let class = wide(DISPLAY_WATCHER_CLASS);
+            let mut wc: WNDCLASSW = std::mem::zeroed();
+            wc.lpfnWndProc = Some(display_watcher_proc);
+            wc.lpszClassName = class.as_ptr();
+            RegisterClassW(&wc);
+            // Never shown, but top-level: message-only windows get no broadcasts.
+            let hwnd = CreateWindowExW(
+                0,
+                class.as_ptr(),
+                class.as_ptr(),
+                WS_POPUP,
+                0,
+                0,
+                0,
+                0,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            if hwnd.is_null() {
+                error!("Could not watch for monitor changes");
+                return;
+            }
+            let mut msg: MSG = std::mem::zeroed();
+            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
+                DispatchMessageW(&msg);
+            }
+        });
 }
 
 pub fn inject_mouse_move_abs(x: f32, y: f32) {
@@ -737,6 +777,24 @@ mod tests {
             unsafe { SendInput(1, &input, size_of::<INPUT>() as i32) };
         }
         std::thread::sleep(Duration::from_millis(200));
+    }
+
+    #[test]
+    fn display_watcher_reports_monitor_changes() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        watch_displays(tx);
+        let class = wide(DISPLAY_WATCHER_CLASS);
+        let hwnd = (0..100)
+            .map(|_| {
+                std::thread::sleep(Duration::from_millis(20));
+                unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) }
+            })
+            .find(|hwnd| !hwnd.is_null())
+            .expect("watcher window exists");
+        assert!(rx.try_recv().is_err());
+        // What Windows sends every top-level window when monitors change.
+        unsafe { SendMessageW(hwnd, WM_DISPLAYCHANGE, 32, 0) };
+        assert!(rx.try_recv().is_ok());
     }
 
     #[test]

@@ -1,253 +1,132 @@
-use std::collections::HashMap;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
+//! OS clipboard access and file transfer bookkeeping. Nothing here polls: the
+//! coordinator asks for the clipboard only when control moves between machines.
 
-use anyhow::Result;
+mod files;
+
+use std::io::Cursor;
+use std::path::PathBuf;
+
+use anyhow::{anyhow, bail, Result};
 use arboard::{Clipboard, ImageData};
-use noborder_core::ControlPacket;
-use parking_lot::Mutex;
-use sha2::{Digest, Sha256};
-use tokio::sync::mpsc;
-use tracing::{debug, warn};
-use uuid::Uuid;
 
-const FILE_CHUNK_SIZE: usize = 256 * 1024; // 256 KB per QUIC frame
+pub use files::{FileReceiver, FileTransferProgress, OutgoingFile, FILE_CHUNK_SIZE};
 
-#[derive(Debug, Clone)]
-pub enum ClipboardEvent {
-    TextChanged(String),
-    ImageChanged {
+#[derive(Debug, Clone, PartialEq)]
+pub enum ClipboardContent {
+    Text(String),
+    Image {
         width: u32,
         height: u32,
         rgba: Vec<u8>,
     },
+    Files(Vec<PathBuf>),
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct FileTransferProgress {
-    pub transfer_id: Uuid,
-    pub filename: String,
-    pub total_bytes: u64,
-    pub transferred_bytes: u64,
-    pub completed: bool,
-    pub saved_path: Option<String>,
+/// A number the OS bumps whenever the clipboard changes. Comparing it is free,
+/// unlike reading the clipboard, which can mean copying a whole image.
+pub fn change_count() -> u64 {
+    #[cfg(target_os = "windows")]
+    return unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() } as u64;
+    #[cfg(target_os = "macos")]
+    #[allow(unused_unsafe)]
+    return unsafe { objc2_app_kit::NSPasteboard::generalPasteboard().changeCount() } as u64;
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    return 0;
 }
 
-pub struct ClipboardManager {
-    last_hash: Arc<Mutex<String>>,
-    seq: AtomicU64,
-}
-
-impl ClipboardManager {
-    pub fn new() -> Self {
-        Self {
-            last_hash: Arc::new(Mutex::new(String::new())),
-            seq: AtomicU64::new(1),
+pub fn read() -> Option<ClipboardContent> {
+    let mut clipboard = Clipboard::new().ok()?;
+    if let Ok(files) = clipboard.get().file_list() {
+        if !files.is_empty() {
+            return Some(ClipboardContent::Files(files));
         }
     }
-
-    pub fn next_seq(&self) -> u64 {
-        self.seq.fetch_add(1, Ordering::Relaxed)
+    if let Ok(text) = clipboard.get_text() {
+        if !text.is_empty() {
+            return Some(ClipboardContent::Text(text));
+        }
     }
+    let image = clipboard.get_image().ok()?;
+    Some(ClipboardContent::Image {
+        width: image.width as u32,
+        height: image.height as u32,
+        rgba: image.bytes.into_owned(),
+    })
+}
 
-    pub fn start_watcher(&self, tx: mpsc::UnboundedSender<ClipboardEvent>) {
-        let last_hash = Arc::clone(&self.last_hash);
-        std::thread::Builder::new()
-            .name("noborder-clipboard".into())
-            .spawn(move || {
-                let Ok(mut cb) = Clipboard::new() else {
-                    warn!("Clipboard unavailable on this session");
-                    return;
-                };
-                loop {
-                    std::thread::sleep(Duration::from_millis(350));
-                    if let Ok(text) = cb.get_text() {
-                        if !text.is_empty() {
-                            let hash = sha256_hex(text.as_bytes());
-                            let mut guard = last_hash.lock();
-                            if *guard != hash {
-                                *guard = hash;
-                                drop(guard);
-                                let _ = tx.send(ClipboardEvent::TextChanged(text));
-                                continue;
-                            }
-                        }
-                    }
-                    if let Ok(img) = cb.get_image() {
-                        let hash = sha256_hex(&img.bytes);
-                        let mut guard = last_hash.lock();
-                        if *guard != hash {
-                            *guard = hash;
-                            drop(guard);
-                            let _ = tx.send(ClipboardEvent::ImageChanged {
-                                width: img.width as u32,
-                                height: img.height as u32,
-                                rgba: img.bytes.into_owned(),
-                            });
-                        }
-                    }
-                }
-            })
-            .ok();
-    }
-
-    pub fn set_remote_text(&self, text: &str) -> Result<()> {
-        let hash = sha256_hex(text.as_bytes());
-        *self.last_hash.lock() = hash;
-        let mut cb = Clipboard::new()?;
-        cb.set_text(text.to_string())?;
-        Ok(())
-    }
-
-    pub fn set_remote_image(&self, width: u32, height: u32, rgba: Vec<u8>) -> Result<()> {
-        let hash = sha256_hex(&rgba);
-        *self.last_hash.lock() = hash;
-        let mut cb = Clipboard::new()?;
-        cb.set_image(ImageData {
+pub fn write(content: ClipboardContent) -> Result<()> {
+    let mut clipboard = Clipboard::new()?;
+    match content {
+        ClipboardContent::Text(text) => clipboard.set_text(text)?,
+        ClipboardContent::Image { width, height, rgba } => clipboard.set_image(ImageData {
             width: width as usize,
             height: height as usize,
             bytes: rgba.into(),
-        })?;
-        Ok(())
+        })?,
+        ClipboardContent::Files(files) => clipboard.set().file_list(&files)?,
     }
+    Ok(())
 }
 
-impl Default for ClipboardManager {
-    fn default() -> Self {
-        Self::new()
+/// Largest decoded image we accept from a peer (an 8K screenshot is 127 MiB).
+const MAX_IMAGE_BYTES: usize = 256 * 1024 * 1024;
+
+pub fn encode_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>> {
+    if rgba.len() != width as usize * height as usize * 4 {
+        bail!("Image data does not match its {width}x{height} size");
     }
+    let mut out = Vec::new();
+    let mut encoder = png::Encoder::new(&mut out, width, height);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    encoder.set_compression(png::Compression::Fast);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(rgba)?;
+    writer.finish()?;
+    Ok(out)
 }
 
-struct IncomingFile {
-    filename: String,
-    total_size: u64,
-    expected_sha256: [u8; 32],
-    received: u64,
-    buffer: Vec<u8>,
+pub fn decode_png(png_bytes: &[u8]) -> Result<ClipboardContent> {
+    let mut decoder = png::Decoder::new(Cursor::new(png_bytes));
+    let mut limits = png::Limits::default();
+    limits.bytes = MAX_IMAGE_BYTES;
+    decoder.set_limits(limits);
+    let mut reader = decoder.read_info()?;
+    let size = reader
+        .output_buffer_size()
+        .filter(|size| *size <= MAX_IMAGE_BYTES)
+        .ok_or_else(|| anyhow!("Image is too large"))?;
+    let mut rgba = vec![0; size];
+    let frame = reader.next_frame(&mut rgba)?;
+    if frame.color_type != png::ColorType::Rgba || frame.bit_depth != png::BitDepth::Eight {
+        bail!("Unsupported image format");
+    }
+    rgba.truncate(frame.buffer_size());
+    Ok(ClipboardContent::Image {
+        width: frame.width,
+        height: frame.height,
+        rgba,
+    })
 }
 
-pub struct FileTransferManager {
-    download_dir: PathBuf,
-    incoming: Mutex<HashMap<Uuid, IncomingFile>>,
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-impl FileTransferManager {
-    pub fn new(download_dir: PathBuf) -> Self {
-        let _ = std::fs::create_dir_all(&download_dir);
-        Self {
-            download_dir,
-            incoming: Mutex::new(HashMap::new()),
-        }
+    #[test]
+    fn png_round_trips_and_shrinks_a_screenshot_like_image() {
+        let (width, height) = (640u32, 360u32);
+        let rgba: Vec<u8> = (0..width * height)
+            .flat_map(|i| if (i / width) % 40 < 20 { [30, 30, 30, 255] } else { [240, 240, 240, 255] })
+            .collect();
+        let png = encode_png(width, height, &rgba).unwrap();
+        assert!(png.len() < rgba.len() / 20, "{} of {}", png.len(), rgba.len());
+        assert_eq!(decode_png(&png).unwrap(), ClipboardContent::Image { width, height, rgba });
     }
 
-    pub fn prepare_outgoing(&self, path: &Path) -> Result<Vec<ControlPacket>> {
-        let data = std::fs::read(path)?;
-        let filename = path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("file.bin")
-            .to_string();
-        let transfer_id = Uuid::new_v4();
-        let size = data.len() as u64;
-        let sha256: [u8; 32] = Sha256::digest(&data).into();
-
-        let mut packets = Vec::new();
-        packets.push(ControlPacket::FileOffer {
-            transfer_id,
-            filename,
-            size,
-            sha256,
-        });
-
-        let total_chunks = (data.len() + FILE_CHUNK_SIZE - 1) / FILE_CHUNK_SIZE.max(1);
-        for (idx, chunk) in data.chunks(FILE_CHUNK_SIZE).enumerate() {
-            packets.push(ControlPacket::FileChunk {
-                transfer_id,
-                offset: (idx * FILE_CHUNK_SIZE) as u64,
-                data: chunk.to_vec(),
-                is_last: idx + 1 == total_chunks,
-            });
-        }
-
-        if data.is_empty() {
-            packets.push(ControlPacket::FileChunk {
-                transfer_id,
-                offset: 0,
-                data: Vec::new(),
-                is_last: true,
-            });
-        }
-
-        Ok(packets)
+    #[test]
+    fn mismatched_or_corrupt_images_are_rejected() {
+        assert!(encode_png(10, 10, &[0; 16]).is_err());
+        assert!(decode_png(b"not a png").is_err());
     }
-
-    pub fn handle_offer(
-        &self,
-        transfer_id: Uuid,
-        filename: String,
-        size: u64,
-        sha256: [u8; 32],
-    ) {
-        let safe_name = Path::new(&filename)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("received.bin")
-            .to_string();
-        self.incoming.lock().insert(
-            transfer_id,
-            IncomingFile {
-                filename: safe_name,
-                total_size: size,
-                expected_sha256: sha256,
-                received: 0,
-                buffer: Vec::with_capacity(size.min(16 * 1024 * 1024) as usize),
-            },
-        );
-    }
-
-    pub fn handle_chunk(
-        &self,
-        transfer_id: Uuid,
-        data: &[u8],
-        is_last: bool,
-    ) -> Option<FileTransferProgress> {
-        let mut map = self.incoming.lock();
-        let entry = map.get_mut(&transfer_id)?;
-        entry.buffer.extend_from_slice(data);
-        entry.received += data.len() as u64;
-
-        let mut saved_path = None;
-        if is_last {
-            let actual: [u8; 32] = Sha256::digest(&entry.buffer).into();
-            if actual == entry.expected_sha256 {
-                let target = self.download_dir.join(&entry.filename);
-                if std::fs::write(&target, &entry.buffer).is_ok() {
-                    debug!("Saved transferred file to {:?}", target);
-                    saved_path = Some(target.to_string_lossy().to_string());
-                }
-            } else {
-                warn!("SHA-256 mismatch for file {}", entry.filename);
-            }
-        }
-
-        let progress = FileTransferProgress {
-            transfer_id,
-            filename: entry.filename.clone(),
-            total_bytes: entry.total_size,
-            transferred_bytes: entry.received,
-            completed: is_last,
-            saved_path,
-        };
-
-        if is_last {
-            map.remove(&transfer_id);
-        }
-        Some(progress)
-    }
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    hex::encode(Sha256::digest(bytes))
 }

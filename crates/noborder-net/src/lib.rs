@@ -3,4 +3,5 @@ pub mod tls;
 pub mod transport;
 
 pub use discovery::{get_primary_lan_ip, DiscoveredPeer, MdnsDiscovery};
-pub use transport::{NetEvent, NetNode, DEFAULT_PORT};
+pub use tls::{Fingerprint, Identity};
+pub use transport::{BulkPacket, BulkStream, NetEvent, NetNode, BULK_QUEUE, DEFAULT_PORT};

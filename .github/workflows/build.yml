@@ -38,6 +38,11 @@ jobs:
           targets: ${{ matrix.os == 'macos-latest' && 'aarch64-apple-darwin,x86_64-apple-darwin' || 'x86_64-pc-windows-msvc' }}
       - name: Install frontend dependencies
         run: npm ci
+      - name: Build frontend
+        run: npm run build
+      # Every crate on the real OS, including the two-machine end-to-end tests.
+      - name: Test
+        run: cargo test --workspace
       - name: Build Tauri bundle
         uses: tauri-apps/tauri-action@v0
         env:
@@ -48,3 +53,22 @@ jobs:
           releaseName: 'NoBorder ${{ github.ref_name }}'
           releaseDraft: false
           prerelease: false
+      - name: Check installer size
+        run: node scripts/check-bundle-size.mjs
+
+  # The updater only installs signed releases. Runs even if one platform failed,
+  # so the installers that did get published can still be updated to.
+  sign-release:
+    if: always() && startsWith(github.ref, 'refs/tags/v')
+    needs: build-app
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Sign installers
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NOBORDER_UPDATE_KEY: ${{ secrets.NOBORDER_UPDATE_KEY }}
+        run: node scripts/sign-release.mjs ${{ github.ref_name }}

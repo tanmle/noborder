@@ -104,13 +104,6 @@ pub fn stop_capture() {
     macos::stop_capture();
 }
 
-pub fn inject_mouse_move_delta(dx: f32, dy: f32) {
-    #[cfg(target_os = "windows")]
-    windows::inject_mouse_move_delta(dx, dy);
-    #[cfg(target_os = "macos")]
-    macos::inject_mouse_move_delta(dx, dy);
-}
-
 pub fn inject_mouse_move_abs(x: f32, y: f32) {
     let _dragging = INJECTED.lock().move_to(x, y);
     #[cfg(target_os = "windows")]
@@ -119,16 +112,20 @@ pub fn inject_mouse_move_abs(x: f32, y: f32) {
     macos::inject_mouse_move_abs(x, y, _dragging);
 }
 
-pub fn park_cursor_center() {
+/// Puts the local cursor out of sight while this machine controls another one.
+pub fn park_cursor() {
     #[cfg(target_os = "windows")]
-    windows::park_cursor_center();
+    windows::park_cursor();
 }
 
-pub fn set_cursor_hidden(hidden: bool) {
+/// Sends `()` on `tx` whenever monitors are added, removed, resized or moved.
+pub fn watch_displays(tx: mpsc::UnboundedSender<()>) {
     #[cfg(target_os = "windows")]
-    windows::set_cursor_hidden(hidden);
-    #[cfg(not(target_os = "windows"))]
-    let _ = hidden;
+    windows::watch_displays(tx);
+    #[cfg(target_os = "macos")]
+    macos::watch_displays(tx);
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let _ = tx;
 }
 
 pub fn inject_mouse_button(button: MouseBtn, pressed: bool) {

@@ -1,22 +1,31 @@
 mod autostart;
 mod coordinator;
+mod platform;
 mod updater;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use coordinator::{AppSettings, Coordinator, DashboardStateDto};
+use coordinator::{AppSettings, Config, Coordinator, DashboardStateDto, UiEvent};
 use noborder_core::PeerId;
+use noborder_net::DEFAULT_PORT;
+use platform::OsPlatform;
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
-    Manager, State,
+    AppHandle, Emitter, Manager, State, WebviewWindowBuilder,
 };
 use uuid::Uuid;
 
+const MAIN_WINDOW: &str = "main";
+
 struct AppState {
     coord: Arc<Coordinator>,
+}
+
+fn peer_id(raw: &str) -> Result<PeerId, String> {
+    Uuid::parse_str(raw).map(PeerId).map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -53,12 +62,14 @@ async fn pair_peer(
 }
 
 #[tauri::command]
-fn disconnect_peer(
-    state: State<'_, AppState>,
-    peer_id: String,
-) -> Result<DashboardStateDto, String> {
-    let uuid = Uuid::parse_str(&peer_id).map_err(|e| e.to_string())?;
-    state.coord.disconnect_peer(PeerId(uuid));
+fn disconnect_peer(state: State<'_, AppState>, peer_id: String) -> Result<DashboardStateDto, String> {
+    state.coord.disconnect_peer(self::peer_id(&peer_id)?);
+    Ok(state.coord.snapshot())
+}
+
+#[tauri::command]
+fn forget_peer(state: State<'_, AppState>, peer_id: String) -> Result<DashboardStateDto, String> {
+    state.coord.forget_peer(self::peer_id(&peer_id)?);
     Ok(state.coord.snapshot())
 }
 
@@ -68,8 +79,7 @@ fn respond_to_pair(
     peer_id: String,
     accept: bool,
 ) -> Result<DashboardStateDto, String> {
-    let uuid = Uuid::parse_str(&peer_id).map_err(|e| e.to_string())?;
-    state.coord.respond_to_pair(PeerId(uuid), accept);
+    state.coord.respond_to_pair(self::peer_id(&peer_id)?, accept);
     Ok(state.coord.snapshot())
 }
 
@@ -80,10 +90,9 @@ fn move_layout_node(
     offset_x: f32,
     offset_y: f32,
 ) -> Result<DashboardStateDto, String> {
-    let uuid = Uuid::parse_str(&peer_id).map_err(|e| e.to_string())?;
     state
         .coord
-        .move_layout_node(PeerId(uuid), offset_x, offset_y);
+        .move_layout_node(self::peer_id(&peer_id)?, offset_x, offset_y);
     Ok(state.coord.snapshot())
 }
 
@@ -99,16 +108,12 @@ fn set_device_alias(
     peer_id: String,
     alias: String,
 ) -> Result<DashboardStateDto, String> {
-    let uuid = Uuid::parse_str(&peer_id).map_err(|e| e.to_string())?;
-    state.coord.set_device_alias(PeerId(uuid), alias);
+    state.coord.set_device_alias(self::peer_id(&peer_id)?, alias);
     Ok(state.coord.snapshot())
 }
 
 #[tauri::command]
-fn update_settings(
-    state: State<'_, AppState>,
-    settings: AppSettings,
-) -> DashboardStateDto {
+fn update_settings(state: State<'_, AppState>, settings: AppSettings) -> DashboardStateDto {
     state.coord.update_settings(settings);
     state.coord.snapshot()
 }
@@ -124,10 +129,9 @@ async fn send_file_to_peer(
     peer_id: String,
     file_path: String,
 ) -> Result<(), String> {
-    let uuid = Uuid::parse_str(&peer_id).map_err(|e| e.to_string())?;
     state
         .coord
-        .send_file(PeerId(uuid), PathBuf::from(file_path))
+        .send_file(self::peer_id(&peer_id)?, PathBuf::from(file_path))
         .await
         .map_err(|e| e.to_string())
 }
@@ -139,11 +143,81 @@ async fn check_for_updates() -> Result<updater::UpdateInfo, String> {
 
 #[tauri::command]
 async fn install_update(
-    app: tauri::AppHandle,
+    app: AppHandle,
     asset_url: String,
     asset_name: String,
+    signature_url: String,
 ) -> Result<(), String> {
-    updater::download_and_install_update(app, asset_url, asset_name).await
+    updater::download_and_install_update(app, asset_url, asset_name, signature_url).await
+}
+
+/// The window, WebView included, only exists while it is on screen. In the tray
+/// the app is just the coordinator, which is what keeps it small.
+fn open_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window(MAIN_WINDOW) {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+        return;
+    }
+    let app = app.clone();
+    // Off the event-loop thread: creating a WebView from it deadlocks on Windows.
+    tauri::async_runtime::spawn(async move {
+        let Some(config) = app.config().app.windows.iter().find(|w| w.label == MAIN_WINDOW) else {
+            return;
+        };
+        let built = WebviewWindowBuilder::from_config(&app, config).and_then(|b| b.build());
+        match built {
+            Ok(_) => app.state::<AppState>().coord.set_ui_visible(true),
+            Err(e) => tracing::warn!("Could not open the window: {}", e),
+        }
+    });
+}
+
+fn start_coordinator(app: &AppHandle) -> anyhow::Result<Arc<Coordinator>> {
+    // NOBORDER_DATA_DIR runs a second, separate instance (development, tests).
+    let data_dir = std::env::var_os("NOBORDER_DATA_DIR").map(PathBuf::from);
+    let in_data_dir = |name: &str| data_dir.as_ref().map(|dir| dir.join(name));
+    let state_dir = in_data_dir("state").unwrap_or_else(|| {
+        dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("NoBorder")
+    });
+    let download_dir = in_data_dir("downloads").unwrap_or_else(|| {
+        dirs::download_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("NoBorder")
+    });
+    let clipboard_dir = in_data_dir("clipboard")
+        .unwrap_or_else(|| std::env::temp_dir().join("NoBorder-clipboard"));
+
+    let ui = app.clone();
+    let on_ui_event = Box::new(move |event| {
+        // Nobody to tell while we sit in the tray.
+        if ui.get_webview_window(MAIN_WINDOW).is_none() {
+            return;
+        }
+        match event {
+            UiEvent::StateChanged => {
+                if let Some(state) = ui.try_state::<AppState>() {
+                    let _ = ui.emit("noborder://state", state.coord.snapshot());
+                }
+            }
+            UiEvent::FileProgress(progress) => {
+                let _ = ui.emit("noborder://file-progress", progress);
+            }
+        }
+    });
+
+    tauri::async_runtime::block_on(Coordinator::init(Config {
+        state_dir,
+        download_dir,
+        clipboard_dir,
+        port: DEFAULT_PORT,
+        discovery: true,
+        platform: Arc::new(OsPlatform),
+        on_ui_event,
+    }))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -157,18 +231,13 @@ pub fn run() {
         // is focused and registered for raw input, which tao does by default.
         .device_event_filter(tauri::DeviceEventFilter::Always)
         .setup(|app| {
-            let handle = app.handle().clone();
-            let coord = tauri::async_runtime::block_on(Coordinator::init(handle))
-                .expect("Failed to initialize NoBorder coordinator");
+            let coord = start_coordinator(app.handle())?;
             app.manage(AppState { coord });
 
-            if std::env::args().any(|a| a == "--minimized") {
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.hide();
-                }
+            if !std::env::args().any(|a| a == "--minimized") {
+                open_main_window(app.handle());
             }
 
-            // System tray setup
             let show_item = MenuItem::with_id(app, "show", "Open NoBorder", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
             let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
@@ -184,21 +253,11 @@ pub fn run() {
                         ..
                     } = event
                     {
-                        if let Some(win) = tray.app_handle().get_webview_window("main") {
-                            let _ = win.unminimize();
-                            let _ = win.show();
-                            let _ = win.set_focus();
-                        }
+                        open_main_window(tray.app_handle());
                     }
                 })
                 .on_menu_event(|app, event| match event.id.as_ref() {
-                    "show" => {
-                        if let Some(win) = app.get_webview_window("main") {
-                            let _ = win.unminimize();
-                            let _ = win.show();
-                            let _ = win.set_focus();
-                        }
-                    }
+                    "show" => open_main_window(app),
                     "quit" => app.exit(0),
                     _ => {}
                 })
@@ -211,6 +270,7 @@ pub fn run() {
             request_permissions,
             pair_peer,
             disconnect_peer,
+            forget_peer,
             respond_to_pair,
             move_layout_node,
             arrange_layout,
@@ -224,27 +284,27 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building NoBorder")
         .run(|app, event| match event {
-            tauri::RunEvent::WindowEvent {
-                label,
-                event: tauri::WindowEvent::CloseRequested { api, .. },
-                ..
-            } if label == "main" => {
-                api.prevent_close();
-                if let Some(win) = app.get_webview_window("main") {
-                    let _ = win.hide();
-                }
-            }
+            // Minimizing sends the app to the tray, same as closing the window.
             tauri::RunEvent::WindowEvent {
                 label,
                 event: tauri::WindowEvent::Resized(_),
                 ..
-            } if label == "main" => {
-                if let Some(win) = app.get_webview_window("main") {
+            } if label == MAIN_WINDOW => {
+                if let Some(win) = app.get_webview_window(MAIN_WINDOW) {
                     if win.is_minimized().unwrap_or(false) {
-                        let _ = win.hide();
+                        let _ = win.close();
                     }
                 }
             }
+            tauri::RunEvent::WindowEvent {
+                label,
+                event: tauri::WindowEvent::Destroyed,
+                ..
+            } if label == MAIN_WINDOW => {
+                app.state::<AppState>().coord.set_ui_visible(false);
+            }
+            // Closing the last window is not quitting; only the tray's Quit is.
+            tauri::RunEvent::ExitRequested { api, code: None, .. } => api.prevent_exit(),
             tauri::RunEvent::Exit => {
                 noborder_input::stop_capture();
                 noborder_input::release_all_modifiers();
