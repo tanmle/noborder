@@ -29,6 +29,11 @@ jobs:
           - os: macos-15-intel
             target: universal-apple-darwin
     runs-on: ${{ matrix.os }}
+    # One macOS job at a time: a second one waits here instead of timing out waiting for a runner.
+    concurrency:
+      group: ${{ startsWith(matrix.os, 'macos') && 'macos-runner' || format('{0}-{1}', github.run_id, matrix.os) }}
+    env:
+      MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -44,6 +49,24 @@ jobs:
       # Every crate on the real OS, including the two-machine end-to-end tests.
       - name: Test
         run: cargo test --workspace
+      # macOS ties Accessibility permission to the signing identity. Signing every
+      # release with the same certificate keeps that permission across updates.
+      - name: Import macOS signing certificate
+        if: startsWith(matrix.os, 'macos') && env.MACOS_CERT_P12 != ''
+        env:
+          MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          KEYCHAIN="$RUNNER_TEMP/noborder-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(uuidgen)"
+          echo "$MACOS_CERT_P12" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KEYCHAIN" -P "$MACOS_CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
+          security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
+          rm "$RUNNER_TEMP/cert.p12"
+          echo "APPLE_SIGNING_IDENTITY=NoBorder Self-Signed" >> "$GITHUB_ENV"
       - name: Build Tauri bundle
         uses: tauri-apps/tauri-action@v0
         env:
@@ -54,6 +77,12 @@ jobs:
           releaseName: 'NoBorder ${{ github.ref_name }}'
           releaseDraft: false
           prerelease: false
+      - name: Check macOS signature
+        if: startsWith(matrix.os, 'macos') && env.MACOS_CERT_P12 != ''
+        run: |
+          APP="target/${{ matrix.target }}/release/bundle/macos/NoBorder.app"
+          codesign --verify --deep --strict "$APP"
+          codesign -d -r- "$APP" 2>&1 | grep -i '4260413e86874710e5d724673ba990cd9fa0af2b'
       - name: Check installer size
         run: node scripts/check-bundle-size.mjs
 
