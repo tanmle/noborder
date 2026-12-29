@@ -111,6 +111,7 @@ export function ScreenMap({
         <button
           className="btn btn-small"
           disabled={nodes.length < 2}
+          title="Lines the screens up. Each one stays on the side you put it"
           onClick={async () => onState(await invoke<DashboardState>("arrange_layout"))}
         >
           Auto-arrange

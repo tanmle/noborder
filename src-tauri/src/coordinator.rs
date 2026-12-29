@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use noborder_clipboard::{
     decode_png, encode_png, ClipboardBatch, ClipboardContent, FileReceiver, FileTransferProgress,
     OutgoingFile, RichText,
@@ -34,6 +34,8 @@ use crate::platform::Platform;
 const MAX_CLIPBOARD_BYTES: usize = 60 * 1024 * 1024;
 /// Another app can have the clipboard open for a moment, and Wi-Fi can blink.
 const CLIPBOARD_ATTEMPTS: u32 = 3;
+/// How long after its last byte arrived a peer has to confirm a file.
+const RECEIPT_TIMEOUT: Duration = Duration::from_secs(10);
 /// While we control a peer: how often it is checked on...
 const WATCH_INTERVAL: Duration = Duration::from_millis(100);
 /// ...and how long it may stay silent before the mouse and keyboard come home.
@@ -187,12 +189,23 @@ pub struct DashboardStateDto {
     pub notice: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct FinishedFile {
+    pub filename: String,
+    /// The machine at the other end.
+    pub peer: String,
+    pub incoming: bool,
+    pub error: Option<String>,
+}
+
 /// Something the window should show, if there is one.
 pub enum UiEvent {
     StateChanged,
     /// Another machine asks to pair and someone has to answer soon.
     PairRequest,
     FileProgress(FileTransferProgress),
+    /// A file sent by a user (not a clipboard) arrived, or failed to.
+    FileDone(FinishedFile),
     /// An AI agent started using this machine (with the name of the machine it
     /// runs on), or stopped.
     AgentActive(Option<String>),
@@ -241,6 +254,8 @@ pub struct Coordinator {
     clipboard_synced: Mutex<HashMap<PeerId, u64>>,
     /// The change count on its way to each peer, and how to call it off.
     clipboard_sending: Mutex<HashMap<PeerId, (u64, AbortHandle)>>,
+    /// Files sent and waiting for the peer to confirm them.
+    receipts: Mutex<HashMap<Uuid, (PeerId, oneshot::Sender<Option<String>>)>>,
     notice: Mutex<Option<String>>,
     pub(crate) agent_guard: Mutex<AgentGuard>,
     /// One agent action at a time.
@@ -371,6 +386,7 @@ impl Coordinator {
             reconnecting: Mutex::new(HashSet::new()),
             clipboard_synced: Mutex::new(HashMap::new()),
             clipboard_sending: Mutex::new(HashMap::new()),
+            receipts: Mutex::new(HashMap::new()),
             notice: Mutex::new(None),
             agent_guard: Mutex::new(AgentGuard::default()),
             agent_turn: tokio::sync::Mutex::new(()),
@@ -721,18 +737,54 @@ impl Coordinator {
     /// Sends a file to the peer's Downloads folder, reading it as it goes.
     pub async fn send_file(&self, peer_id: PeerId, path: PathBuf) -> Result<()> {
         let mut file = OutgoingFile::open(&path)?;
-        let sent = self.stream_file(peer_id, &mut file).await;
+        let (confirm, receipt) = oneshot::channel();
+        self.receipts.lock().insert(file.transfer_id(), (peer_id, confirm));
+        let sent = self.stream_file(peer_id, &mut file, receipt).await;
+        self.receipts.lock().remove(&file.transfer_id());
         let error = sent.as_ref().err().map(|e| e.to_string());
-        (self.on_ui_event)(UiEvent::FileProgress(file.progress(error)));
+        self.report_file(peer_id, file.progress(error));
         sent
     }
 
-    async fn stream_file(&self, peer_id: PeerId, file: &mut OutgoingFile) -> Result<()> {
+    fn report_file(&self, peer: PeerId, progress: FileTransferProgress) {
+        if progress.for_clipboard {
+            return;
+        }
+        let done = progress.completed.then(|| FinishedFile {
+            filename: progress.filename.clone(),
+            peer: self.name_of(peer),
+            incoming: progress.incoming,
+            error: progress.error.clone(),
+        });
+        (self.on_ui_event)(UiEvent::FileProgress(progress));
+        if let Some(done) = done {
+            (self.on_ui_event)(UiEvent::FileDone(done));
+        }
+    }
+
+    /// Tells the sender what became of its file.
+    fn send_receipt(self: &Arc<Self>, peer: PeerId, transfer_id: Uuid, error: Option<String>) {
+        let c = Arc::clone(self);
+        tokio::spawn(async move {
+            let _ = c.net.send_bulk(peer, &[ControlPacket::FileReceipt { transfer_id, error }]).await;
+        });
+    }
+
+    async fn stream_file(
+        &self,
+        peer_id: PeerId,
+        file: &mut OutgoingFile,
+        mut receipt: oneshot::Receiver<Option<String>>,
+    ) -> Result<()> {
         const REPORT_EVERY: u64 = 2 * 1024 * 1024;
         let mut stream = self.net.open_bulk(peer_id).await?;
         stream.send(&file.offer()).await?;
         let mut reported = 0;
         while let Some(packet) = file.next_packet()? {
+            // It can fail over there (a full disk) long before the end.
+            if let Ok(Some(error)) = receipt.try_recv() {
+                bail!("{} could not save it: {error}", self.name_of(peer_id));
+            }
             stream.send(&packet).await?;
             let progress = file.progress(None);
             if progress.transferred_bytes - reported >= REPORT_EVERY && !progress.completed {
@@ -740,7 +792,14 @@ impl Coordinator {
                 (self.on_ui_event)(UiEvent::FileProgress(progress));
             }
         }
-        stream.finish()
+        stream.finish_delivered().await?;
+        match tokio::time::timeout(RECEIPT_TIMEOUT, receipt).await {
+            Ok(Ok(Some(error))) => bail!("{} could not save it: {error}", self.name_of(peer_id)),
+            Ok(Err(_)) => bail!("{} disconnected before confirming it", self.name_of(peer_id)),
+            Ok(Ok(None)) => Ok(()),
+            // v0.6.0 never confirms, but everything did reach it.
+            Err(_) => Ok(()),
+        }
     }
 
     /// Tells the other machines we are leaving, so none of them is left waiting.
@@ -1116,8 +1175,9 @@ impl Coordinator {
                 self.agent_waiting.lock().retain(|_, (peer, _)| *peer != peer_id);
                 self.end_agent_session(peer_id);
                 self.unresponsive.lock().remove(&peer_id);
+                self.receipts.lock().retain(|_, (peer, _)| *peer != peer_id);
                 for aborted in self.files.abort_from(peer_id) {
-                    (self.on_ui_event)(UiEvent::FileProgress(aborted));
+                    self.report_file(peer_id, aborted);
                 }
                 let last_addr = self.peers.write().remove(&peer_id).map(|p| p.addr);
                 self.reconnect(peer_id, last_addr);
@@ -1404,17 +1464,32 @@ impl Coordinator {
                 }
                 if let Err(e) = self.files.offer(from, transfer_id, &filename, size, clipboard_batch) {
                     warn!("Cannot receive {}: {}", filename, e);
+                    if clipboard_batch.is_none() {
+                        self.send_receipt(from, transfer_id, Some(e.to_string()));
+                    }
                 }
             }
             ControlPacket::FileChunk { transfer_id, data } => {
                 if let Some(progress) = self.files.chunk(transfer_id, &data) {
-                    (self.on_ui_event)(UiEvent::FileProgress(progress));
+                    if progress.completed && !progress.for_clipboard {
+                        self.send_receipt(from, transfer_id, progress.error.clone());
+                    }
+                    self.report_file(from, progress);
                 }
             }
             ControlPacket::FileEnd { transfer_id, sha256 } => {
                 if let Some(progress) = self.files.end(transfer_id, sha256) {
                     if !progress.for_clipboard {
-                        (self.on_ui_event)(UiEvent::FileProgress(progress));
+                        self.send_receipt(from, transfer_id, progress.error.clone());
+                    }
+                    self.report_file(from, progress);
+                }
+            }
+            ControlPacket::FileReceipt { transfer_id, error } => {
+                let mut receipts = self.receipts.lock();
+                if receipts.get(&transfer_id).is_some_and(|(peer, _)| *peer == from) {
+                    if let Some((_, confirm)) = receipts.remove(&transfer_id) {
+                        let _ = confirm.send(error);
                     }
                 }
             }

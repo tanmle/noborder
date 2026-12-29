@@ -15,7 +15,8 @@ account and no server in between.
   (up to 500 MB) follow the pointer. This includes passwords, so turn sharing
   off in Settings if you don't want that.
 - **Sends files.** Drop files on a device to put them in its
-  `Downloads/NoBorder` folder.
+  `Downloads/NoBorder` folder. A notification tells you once
+  it has arrived.
 - **Comes back.** If the machine you are controlling stops answering, your mouse
   and keyboard return within about a second.
 - **Works with AI agents.** Claude Code and other MCP clients can see and use the

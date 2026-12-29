@@ -17,6 +17,7 @@ noborder-input = { path = "../crates/noborder-input" }
 noborder-clipboard = { path = "../crates/noborder-clipboard" }
 
 tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-notification = "2"
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

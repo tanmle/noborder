@@ -59,6 +59,10 @@ impl OutgoingFile {
         })
     }
 
+    pub fn transfer_id(&self) -> Uuid {
+        self.transfer_id
+    }
+
     pub fn offer(&self) -> ControlPacket {
         ControlPacket::FileOffer {
             transfer_id: self.transfer_id,

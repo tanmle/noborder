@@ -2,6 +2,7 @@ mod agent;
 mod autostart;
 mod coordinator;
 mod mcp;
+mod notify;
 mod platform;
 mod updater;
 
@@ -290,9 +291,14 @@ fn start_coordinator(app: &AppHandle) -> anyhow::Result<Arc<Coordinator>> {
 
     let ui = app.clone();
     let pair_window_opened = Mutex::new(None);
+    let notifier = notify::Notifier::default();
     let on_ui_event = Box::new(move |event| {
         if matches!(event, UiEvent::PairRequest) {
             show_pair_request(&ui, &pair_window_opened);
+            return;
+        }
+        if let UiEvent::FileDone(file) = event {
+            notifier.add(&ui, file);
             return;
         }
         if let UiEvent::AgentActive(agent) = event {
@@ -309,7 +315,7 @@ fn start_coordinator(app: &AppHandle) -> anyhow::Result<Arc<Coordinator>> {
                     let _ = ui.emit("noborder://state", state.coord.snapshot());
                 }
             }
-            UiEvent::PairRequest | UiEvent::AgentActive(_) => {}
+            UiEvent::PairRequest | UiEvent::FileDone(_) | UiEvent::AgentActive(_) => {}
             UiEvent::FileProgress(progress) => {
                 let _ = ui.emit("noborder://file-progress", progress);
             }
@@ -335,6 +341,7 @@ pub fn run() {
         .init();
 
     tauri::Builder::default()
+        .plugin(tauri_plugin_notification::init())
         // Windows skips our low-level keyboard hook while a window of this process
         // is focused and registered for raw input, which tao does by default.
         .device_event_filter(tauri::DeviceEventFilter::Always)

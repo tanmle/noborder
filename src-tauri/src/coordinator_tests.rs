@@ -164,6 +164,7 @@ struct Machine {
     os: Arc<FakeOs>,
     dir: PathBuf,
     transfers: Arc<Mutex<Vec<FileTransferProgress>>>,
+    finished: Arc<Mutex<Vec<FinishedFile>>>,
 }
 
 impl Machine {
@@ -172,6 +173,8 @@ impl Machine {
         *os.displays.lock() = vec![display(1, 0.0, true)];
         let transfers = Arc::new(Mutex::new(Vec::new()));
         let seen = Arc::clone(&transfers);
+        let finished = Arc::new(Mutex::new(Vec::new()));
+        let done = Arc::clone(&finished);
         let coord = Coordinator::init(Config {
             state_dir: dir.join("state"),
             download_dir: dir.join("downloads"),
@@ -181,14 +184,16 @@ impl Machine {
             agent_port: 0,
             platform: os.clone(),
             on_ui_event: Box::new(move |event| {
-                if let UiEvent::FileProgress(progress) = event {
-                    seen.lock().push(progress);
+                match event {
+                    UiEvent::FileProgress(progress) => seen.lock().push(progress),
+                    UiEvent::FileDone(file) => done.lock().push(file),
+                    _ => {}
                 }
             }),
         })
         .await
         .unwrap();
-        Self { coord, os, dir, transfers }
+        Self { coord, os, dir, transfers, finished }
     }
 
     async fn start() -> Self {
@@ -264,7 +269,13 @@ async fn pair_through(addr: SocketAddr, a: &Machine, b: &Machine) {
         a.coord.snapshot().peers.len() == 1 && b.coord.snapshot().peers.len() == 1
     })
     .await;
-    a.coord.arrange_layout();
+    // Each puts the other on its right until one of them settles it.
+    eventually("both to agree on who sits where", || {
+        let to_b = a.coord.layout.read().peer_delta(a.id(), b.id());
+        to_b.is_some() && to_b == b.coord.layout.read().peer_delta(a.id(), b.id())
+    })
+    .await;
+    a.coord.move_layout_node(b.id(), 1920.0, 0.0);
     eventually("B to learn it sits right of A", || {
         b.coord.layout.read().peer_delta(b.id(), a.id()) == Some((-1920.0, 0.0))
     })
@@ -430,7 +441,7 @@ fn copied_files_can_be_pasted_on_the_other_machine() {
         assert_eq!(std::fs::read(&received[0]).unwrap(), content);
         assert_eq!(std::fs::read(&received[1]).unwrap(), b"hello");
         assert!(!b.dir.join("downloads").exists(), "clipboard files don't belong in Downloads");
-        assert!(b.transfers.lock().is_empty());
+        assert!(b.transfers.lock().is_empty() && b.finished.lock().is_empty());
     });
 }
 
@@ -668,6 +679,30 @@ fn a_sent_file_lands_in_the_other_machines_downloads() {
         assert!(b.transfers.lock().len() > 1, "progress was reported along the way");
         let sent = a.transfers.lock().last().cloned().unwrap();
         assert!(sent.completed && !sent.incoming && sent.transferred_bytes == content.len() as u64);
+    });
+}
+
+#[test]
+fn a_file_only_counts_as_sent_once_the_other_machine_has_saved_it() {
+    run(async {
+        let (a, b) = (Machine::start().await, Machine::start().await);
+        pair(&a, &b).await;
+        let done = |m: &Machine| m.finished.lock().last().cloned();
+        let started = Instant::now();
+        a.coord.send_file(b.id(), a.file("ok.txt", b"fine")).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5), "confirmed, not timed out");
+        assert!(b.dir.join("downloads").join("ok.txt").exists());
+        let sent = done(&a).unwrap();
+        assert_eq!((sent.filename.as_str(), sent.incoming, sent.error), ("ok.txt", false, None));
+        assert_eq!(sent.peer, a.coord.name_of(b.id()));
+        eventually("B to report it too", || done(&b).is_some_and(|f| f.incoming && f.error.is_none())).await;
+
+        // B has nowhere to put the next one.
+        std::fs::remove_dir_all(b.dir.join("downloads")).unwrap();
+        std::fs::write(b.dir.join("downloads"), b"in the way").unwrap();
+        let refused = a.coord.send_file(b.id(), a.file("no.txt", b"lost")).await.unwrap_err();
+        assert!(refused.to_string().contains("could not save it"), "{refused}");
+        assert!(done(&a).unwrap().error.is_some());
     });
 }
 

@@ -272,6 +272,12 @@ pub enum ControlPacket {
         id: Uuid,
         result: Result<AgentReply, String>,
     },
+    /// The receiver of a file it was sent has stored and checked it, or why not.
+    /// v0.6.0 does not know this one, so it only ever travels on a bulk stream.
+    FileReceipt {
+        transfer_id: Uuid,
+        error: Option<String>,
+    },
 }
 
 /// A position on a screenshot of one display (counted from 0).
@@ -337,6 +343,7 @@ impl ControlPacket {
                 | Self::ClipboardImage { .. }
                 | Self::ClipboardFiles { .. }
                 | Self::ClipboardSkipped { .. }
+                | Self::FileReceipt { .. }
                 | Self::AgentRequest { .. }
                 | Self::AgentResponse { .. }
                 | Self::FileOffer { .. }

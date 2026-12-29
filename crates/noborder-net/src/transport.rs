@@ -747,6 +747,15 @@ impl BulkStream {
         self.stream.finish()?;
         Ok(())
     }
+
+    /// Like [`Self::finish`], but waits until everything has reached the peer.
+    pub async fn finish_delivered(mut self) -> Result<()> {
+        self.stream.finish()?;
+        if self.stream.stopped().await?.is_some() {
+            return Err(anyhow!("The other machine stopped the transfer"));
+        }
+        Ok(())
+    }
 }
 
 async fn read_stream_loop(
