@@ -64,9 +64,11 @@ function fitView(nodes: PeerLayoutNode[], width: number): View {
 
 export function ScreenMap({
   state,
+  dropPeerId,
   onState,
 }: {
   state: DashboardState;
+  dropPeerId: string | null;
   onState: (next: DashboardState) => void;
 }) {
   const canvasRef = useRef<HTMLDivElement>(null);
@@ -139,8 +141,11 @@ export function ScreenMap({
           return (
             <div
               key={node.peer_id}
+              data-peer-id={isSelf ? undefined : node.peer_id}
               title={`${node.name} · ${describeDisplays(node)}`}
-              className={`screen${isSmall ? " is-small" : ""}${isActive ? " is-active" : ""}${dragged ? " is-dragged" : ""}`}
+              className={`screen${isSmall ? " is-small" : ""}${isActive ? " is-active" : ""}${dragged ? " is-dragged" : ""}${
+                dropPeerId === node.peer_id ? " is-drop" : ""
+              }`}
               style={{
                 width: boxWidth,
                 height: boxHeight,

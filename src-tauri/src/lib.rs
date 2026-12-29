@@ -4,6 +4,7 @@ mod coordinator;
 mod mcp;
 mod notify;
 mod platform;
+mod send_to;
 mod tray_update;
 mod updater;
 
@@ -273,15 +274,22 @@ fn show_agent_sign(app: &AppHandle, agent: Option<String>) {
     });
 }
 
-fn start_coordinator(app: &AppHandle) -> anyhow::Result<Arc<Coordinator>> {
-    // NOBORDER_DATA_DIR runs a second, separate instance (development, tests).
-    let data_dir = std::env::var_os("NOBORDER_DATA_DIR").map(PathBuf::from);
-    let in_data_dir = |name: &str| data_dir.as_ref().map(|dir| dir.join(name));
-    let state_dir = in_data_dir("state").unwrap_or_else(|| {
+/// NOBORDER_DATA_DIR runs a second, separate instance (development, tests).
+fn separate_data_dir() -> Option<PathBuf> {
+    std::env::var_os("NOBORDER_DATA_DIR").map(PathBuf::from)
+}
+
+fn state_dir() -> PathBuf {
+    separate_data_dir().map(|dir| dir.join("state")).unwrap_or_else(|| {
         dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("NoBorder")
-    });
+    })
+}
+
+fn start_coordinator(app: &AppHandle) -> anyhow::Result<Arc<Coordinator>> {
+    let data_dir = separate_data_dir();
+    let in_data_dir = |name: &str| data_dir.as_ref().map(|dir| dir.join(name));
     let download_dir = in_data_dir("downloads").unwrap_or_else(|| {
         dirs::download_dir()
             .unwrap_or_else(|| PathBuf::from("."))
@@ -324,7 +332,7 @@ fn start_coordinator(app: &AppHandle) -> anyhow::Result<Arc<Coordinator>> {
     });
 
     tauri::async_runtime::block_on(Coordinator::init(Config {
-        state_dir,
+        state_dir: state_dir(),
         download_dir,
         clipboard_dir,
         port: DEFAULT_PORT,
@@ -337,6 +345,9 @@ fn start_coordinator(app: &AppHandle) -> anyhow::Result<Arc<Coordinator>> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    if send_to::run_command(&state_dir()) {
+        return;
+    }
     tracing_subscriber::fmt()
         .with_env_filter("info,noborder=debug")
         .init();
@@ -348,6 +359,11 @@ pub fn run() {
         .device_event_filter(tauri::DeviceEventFilter::Always)
         .setup(|app| {
             let coord = start_coordinator(app.handle())?;
+            tauri::async_runtime::spawn(send_to::serve(
+                Arc::clone(&coord),
+                state_dir(),
+                separate_data_dir().is_none(),
+            ));
             app.manage(AppState { coord });
 
             if !std::env::args().any(|a| a == "--minimized") {
@@ -429,6 +445,9 @@ pub fn run() {
             // Closing the last window is not quitting; only the tray's Quit is.
             tauri::RunEvent::ExitRequested { api, code: None, .. } => api.prevent_exit(),
             tauri::RunEvent::Exit => {
+                if separate_data_dir().is_none() {
+                    send_to::remove_menu();
+                }
                 noborder_input::stop_capture();
                 noborder_input::unpark_cursor();
                 noborder_input::release_all_modifiers();

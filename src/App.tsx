@@ -147,7 +147,7 @@ export default function App() {
       );
     });
 
-    // Files go to the device row they are dropped on, or to the only connected device.
+    // Files go to the screen or device row they are dropped on, or to the only connected device.
     const peerAt = (pos: { x: number; y: number }) => {
       const connected = (stateRef.current?.peers ?? []).filter((p) => p.connected);
       const row = document
@@ -167,7 +167,7 @@ export default function App() {
         const peerId = peerAt(drag.position);
         setDropPeerId(null);
         if (!peerId) {
-          setFileNote("Drop the files on a connected device to send them.");
+          setFileNote("Drop the files on a connected screen or device to send them.");
           return;
         }
         setFileNote(null);
@@ -276,7 +276,7 @@ export default function App() {
           <p>{status.detail}</p>
         </section>
 
-        <ScreenMap state={state} onState={setState} />
+        <ScreenMap state={state} dropPeerId={dropPeerId} onState={setState} />
         <Devices state={state} devices={listDevices(state)} dropPeerId={dropPeerId} onState={setState} />
 
         {transfers.map((t) => (
@@ -286,7 +286,7 @@ export default function App() {
 
       <footer className="footer">
         <span className={fileNote ? "is-warn" : undefined}>
-          {fileNote ?? (hasConnection ? "Drop files on a device to send them" : "")}
+          {fileNote ?? (hasConnection ? "Drop files on a screen or device to send them" : "")}
         </span>
         {updater.info?.has_update ? <UpdateButton updater={updater} /> : <span>v{state.version}</span>}
       </footer>

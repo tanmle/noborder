@@ -64,6 +64,7 @@ export interface AppSettings {
   launch_at_startup: boolean;
   switch_hotkeys: boolean;
   agent_server: boolean;
+  file_menu: boolean;
 }
 
 export type ToggleKey = {

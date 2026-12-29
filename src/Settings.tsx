@@ -2,13 +2,19 @@ import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ArrowLeft, Download, RefreshCw } from "lucide-react";
 import { AgentSettings } from "./AgentSettings";
-import { OS_LABEL, type DashboardState, type ToggleKey, type UpdateInfo, type UpdateProgress } from "./types";
+import { OS_LABEL, type DashboardState, type Os, type ToggleKey, type UpdateInfo, type UpdateProgress } from "./types";
 
-const TOGGLES: { key: ToggleKey; label: string; help: string }[] = [
+const TOGGLES: { key: ToggleKey; label: string; help: string; only?: Os }[] = [
   {
     key: "sync_clipboard",
     label: "Share the clipboard",
     help: "Copied text, images, files and folders follow the pointer.",
+  },
+  {
+    key: "file_menu",
+    label: "Send files from the right-click menu",
+    help: "Lists connected machines in File Explorer. On Windows 11, look under Show more options.",
+    only: "Windows",
   },
   {
     key: "auto_connect",
@@ -130,7 +136,7 @@ export function Settings({
         </section>
 
         <section className="group">
-          {TOGGLES.map((t) => (
+          {TOGGLES.filter((t) => !t.only || t.only === state.self_os).map((t) => (
             <label key={t.key} className="setting">
               <span className="row-text">
                 <span className="setting-label">{t.label}</span>

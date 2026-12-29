@@ -59,6 +59,8 @@ pub struct AppSettings {
     pub switch_hotkeys: bool,
     /// Runs the MCP server that AI agents on this machine connect to.
     pub agent_server: bool,
+    /// Offers the connected machines in Explorer's right-click menu for files.
+    pub file_menu: bool,
 }
 
 /// The name the user gave this computer.
@@ -88,6 +90,7 @@ impl Default for AppSettings {
             launch_at_startup: false,
             switch_hotkeys: true,
             agent_server: false,
+            file_menu: true,
         }
     }
 }
@@ -565,6 +568,17 @@ impl Coordinator {
         self.layout.read().nodes.clone()
     }
 
+    /// The other ones, from left to right.
+    pub(crate) fn connected_machines(&self) -> Vec<(PeerId, String)> {
+        let order = self.layout.read().switch_order();
+        let others = order.into_iter().filter(|id| *id != self.self_id);
+        others.map(|id| (id, self.name_of(id))).collect()
+    }
+
+    pub(crate) fn wants_file_menu(&self) -> bool {
+        self.settings.read().file_menu
+    }
+
     pub(crate) fn name_of(&self, peer: PeerId) -> String {
         if let Some(alias) = self.aliases.read().get(&peer.0) {
             return alias.clone();
@@ -736,7 +750,14 @@ impl Coordinator {
 
     /// Sends a file to the peer's Downloads folder, reading it as it goes.
     pub async fn send_file(&self, peer_id: PeerId, path: PathBuf) -> Result<()> {
-        let mut file = OutgoingFile::open(&path)?;
+        let mut file = OutgoingFile::open(&path).inspect_err(|e| {
+            (self.on_ui_event)(UiEvent::FileDone(FinishedFile {
+                filename: path.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+                peer: self.name_of(peer_id),
+                incoming: false,
+                error: Some(e.to_string()),
+            }));
+        })?;
         let (confirm, receipt) = oneshot::channel();
         self.receipts.lock().insert(file.transfer_id(), (peer_id, confirm));
         let sent = self.stream_file(peer_id, &mut file, receipt).await;

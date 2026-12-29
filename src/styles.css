@@ -262,6 +262,11 @@ input {
   box-shadow: 0 0 0 3px var(--accent-soft);
 }
 
+.screen.is-drop {
+  border-color: var(--accent);
+  background: var(--accent-panel);
+}
+
 .screen.is-dragged {
   cursor: grabbing;
   z-index: 1;
