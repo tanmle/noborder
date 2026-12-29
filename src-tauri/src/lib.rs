@@ -4,6 +4,7 @@ mod coordinator;
 mod mcp;
 mod notify;
 mod platform;
+mod tray_update;
 mod updater;
 
 use std::net::SocketAddr;
@@ -355,7 +356,10 @@ pub fn run() {
 
             let show_item = MenuItem::with_id(app, "show", "Open NoBorder", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+            let update_item =
+                MenuItem::with_id(app, tray_update::MENU_ID, tray_update::CHECK, true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show_item, &update_item, &quit_item])?;
+            let update_item = tray_update::UpdateItem::new(update_item);
 
             let _tray = TrayIconBuilder::new()
                 .icon(app.default_window_icon().unwrap().clone())
@@ -371,8 +375,9 @@ pub fn run() {
                         open_main_window(tray.app_handle());
                     }
                 })
-                .on_menu_event(|app, event| match event.id.as_ref() {
+                .on_menu_event(move |app, event| match event.id.as_ref() {
                     "show" => open_main_window(app),
+                    tray_update::MENU_ID => update_item.clicked(app),
                     "quit" => app.exit(0),
                     _ => {}
                 })

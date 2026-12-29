@@ -1,5 +1,4 @@
-//! System notifications about sent and received files, which show even while
-//! the app sits in the tray.
+//! System notifications, which show even while the app sits in the tray.
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -11,6 +10,12 @@ use crate::coordinator::FinishedFile;
 
 /// Files dropped together finish at about the same time: one notification does.
 const GATHER: Duration = Duration::from_millis(1500);
+
+pub fn show(app: &AppHandle, title: &str, body: &str) {
+    if let Err(e) = app.notification().builder().title(title).body(body).show() {
+        tracing::warn!("Could not show a notification: {}", e);
+    }
+}
 
 #[derive(Default, Clone)]
 pub struct Notifier {
@@ -36,9 +41,7 @@ impl Notifier {
                 std::mem::take(&mut *finished)
             };
             for (title, body) in summarize(&files) {
-                if let Err(e) = app.notification().builder().title(title).body(body).show() {
-                    tracing::warn!("Could not show a notification: {}", e);
-                }
+                show(&app, &title, &body);
             }
         });
     }

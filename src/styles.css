@@ -229,7 +229,6 @@ input {
 
 .map-canvas {
   position: relative;
-  height: clamp(100px, 17vh, 240px);
   overflow: hidden;
   border-radius: 8px;
 }
@@ -246,6 +245,15 @@ input {
   cursor: grab;
   touch-action: none;
   transition: border-color 0.15s, box-shadow 0.15s, background-color 0.15s;
+}
+
+.screen.is-small {
+  padding: 3px 4px;
+  border-radius: 6px;
+}
+
+.screen.is-small .screen-name {
+  font-size: 10px;
 }
 
 .screen.is-active {
@@ -720,7 +728,7 @@ input {
   flex: 1;
 }
 
-.screen-meta > span:first-child {
+.screen-meta > span:first-child:not(:last-child) {
   overflow: hidden;
   text-overflow: ellipsis;
 }

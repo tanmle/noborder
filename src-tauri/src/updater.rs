@@ -1,4 +1,5 @@
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter};
@@ -108,7 +109,23 @@ pub async fn check_github_release() -> Result<UpdateInfo, String> {
     })
 }
 
+/// The tray menu and the window can both ask, but they share the downloaded file.
 pub async fn download_and_install_update(
+    app: AppHandle,
+    asset_url: String,
+    asset_name: String,
+    signature_url: String,
+) -> Result<(), String> {
+    static INSTALLING: AtomicBool = AtomicBool::new(false);
+    if INSTALLING.swap(true, Ordering::SeqCst) {
+        return Err("The update is already being installed.".into());
+    }
+    let result = install(app, asset_url, asset_name, signature_url).await;
+    INSTALLING.store(false, Ordering::SeqCst);
+    result
+}
+
+async fn install(
     app: AppHandle,
     asset_url: String,
     asset_name: String,

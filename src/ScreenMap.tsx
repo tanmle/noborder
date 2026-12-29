@@ -4,6 +4,7 @@ import { MousePointer2 } from "lucide-react";
 import type { DashboardState, PeerLayoutNode } from "./types";
 
 interface View {
+  height: number;
   scale: number;
   originX: number;
   originY: number;
@@ -31,8 +32,13 @@ function describeDisplays(n: PeerLayoutNode) {
   return inches >= 5 && inches <= 120 ? `${size} · ${Math.round(inches)}″` : size;
 }
 
-function fitView(nodes: PeerLayoutNode[], width: number, height: number): View {
-  if (!nodes.length) return { scale: 0.06, originX: 40, originY: 24 };
+const MARGIN = 10;
+const MIN_HEIGHT = 110;
+const MAX_HEIGHT = 230;
+
+/** Everything is drawn to scale: a box larger than its screen would cover its neighbours. */
+function fitView(nodes: PeerLayoutNode[], width: number): View {
+  if (!nodes.length) return { height: MIN_HEIGHT, scale: 0.06, originX: 40, originY: 24 };
   let minX = Infinity;
   let minY = Infinity;
   let maxX = -Infinity;
@@ -46,8 +52,10 @@ function fitView(nodes: PeerLayoutNode[], width: number, height: number): View {
   }
   const spanW = Math.max(1, maxX - minX);
   const spanH = Math.max(1, maxY - minY);
-  const scale = Math.min(0.07, (width - 24) / spanW, (height - 20) / spanH);
+  const scale = Math.min(0.07, (width - 2 * MARGIN) / spanW, (MAX_HEIGHT - 2 * MARGIN) / spanH);
+  const height = Math.max(MIN_HEIGHT, spanH * scale + 2 * MARGIN);
   return {
+    height,
     scale,
     originX: (width - spanW * scale) / 2 - minX * scale,
     originY: (height - spanH * scale) / 2 - minY * scale,
@@ -62,15 +70,14 @@ export function ScreenMap({
   onState: (next: DashboardState) => void;
 }) {
   const canvasRef = useRef<HTMLDivElement>(null);
-  const [size, setSize] = useState({ width: 400, height: 140 });
+  const [width, setWidth] = useState(380);
   const [drag, setDrag] = useState<Drag | null>(null);
 
   useEffect(() => {
     const el = canvasRef.current;
     if (!el) return;
     const measure = () => {
-      const r = el.getBoundingClientRect();
-      if (r.width > 0 && r.height > 0) setSize({ width: r.width, height: r.height });
+      if (el.clientWidth > 0) setWidth(el.clientWidth);
     };
     measure();
     const observer = new ResizeObserver(measure);
@@ -80,7 +87,7 @@ export function ScreenMap({
 
   const nodes = state.layout.nodes;
   // The view stays frozen while a screen is dragged so the others do not rescale under the pointer.
-  const view = drag?.view ?? fitView(nodes, size.width, size.height);
+  const view = drag?.view ?? fitView(nodes, width);
 
   async function drop() {
     if (!drag) return;
@@ -117,7 +124,7 @@ export function ScreenMap({
           Auto-arrange
         </button>
       </div>
-      <div className="map-canvas" ref={canvasRef}>
+      <div className="map-canvas" ref={canvasRef} style={{ height: view.height }}>
         {nodes.map((node) => {
           const b = nodeBounds(node);
           const dragged = drag?.peerId === node.peer_id;
@@ -125,15 +132,20 @@ export function ScreenMap({
           const isActive = node.peer_id === state.active_peer_id;
           const hotkey = state.switch_order.indexOf(node.peer_id) + 1;
           const showHotkey = state.settings.switch_hotkeys && hotkey >= 1 && hotkey <= 9;
+          // One pixel on each side keeps touching screens apart.
+          const boxWidth = Math.max(8, (b.maxX - b.minX) * view.scale - 2);
+          const boxHeight = Math.max(8, (b.maxY - b.minY) * view.scale - 2);
+          const isSmall = boxWidth < 88 || boxHeight < 46;
           return (
             <div
               key={node.peer_id}
-              className={`screen${isActive ? " is-active" : ""}${dragged ? " is-dragged" : ""}`}
+              title={`${node.name} · ${describeDisplays(node)}`}
+              className={`screen${isSmall ? " is-small" : ""}${isActive ? " is-active" : ""}${dragged ? " is-dragged" : ""}`}
               style={{
-                width: Math.max(88, (b.maxX - b.minX) * view.scale),
-                height: Math.max(52, (b.maxY - b.minY) * view.scale),
-                left: view.originX + b.minX * view.scale + (dragged ? drag.dx : 0),
-                top: view.originY + b.minY * view.scale + (dragged ? drag.dy : 0),
+                width: boxWidth,
+                height: boxHeight,
+                left: view.originX + b.minX * view.scale + 1 + (dragged ? drag.dx : 0),
+                top: view.originY + b.minY * view.scale + 1 + (dragged ? drag.dy : 0),
               }}
               onPointerDown={(e) => {
                 e.currentTarget.setPointerCapture(e.pointerId);
@@ -149,18 +161,18 @@ export function ScreenMap({
             >
               <div className="screen-row">
                 <span className="screen-name">{node.name}</span>
-                {isActive ? (
+                {isSmall ? null : isActive ? (
                   <MousePointer2 size={13} aria-label="Pointer is here" />
                 ) : (
                   isSelf && <span className="screen-tag">You</span>
                 )}
               </div>
-              <div className="screen-row screen-meta">
-                <span>
-                  {describeDisplays(node)}
-                </span>
-                {showHotkey && <span>F{hotkey}</span>}
-              </div>
+              {(!isSmall || (showHotkey && boxHeight >= 32)) && (
+                <div className="screen-row screen-meta">
+                  {!isSmall && <span>{describeDisplays(node)}</span>}
+                  {showHotkey && <span>F{hotkey}</span>}
+                </div>
+              )}
             </div>
           );
         })}

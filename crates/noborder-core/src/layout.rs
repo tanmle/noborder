@@ -61,47 +61,6 @@ impl PeerLayoutNode {
         (self.offset_x + x * scale, self.offset_y + y * scale)
     }
 
-    fn canvas_rect(&self, display: usize) -> Rect {
-        let Some(d) = self.displays.get(display) else {
-            return self.bounds();
-        };
-        let (left, top) = self.to_canvas(d.x, d.y);
-        let (right, bottom) = self.to_canvas(d.x + d.width, d.y + d.height);
-        (left, top, right, bottom)
-    }
-
-    /// The monitor a neighbour on `side` is next to: one with no other monitor
-    /// in between, closest to `near` along that side.
-    fn monitor_facing(&self, side: ScreenEdge, near: f32) -> usize {
-        let axis = Axis::along(side);
-        let reach = |r: Rect| match side {
-            ScreenEdge::Left => -r.0,
-            ScreenEdge::Right => r.2,
-            ScreenEdge::Top => -r.1,
-            ScreenEdge::Bottom => r.3,
-        };
-        let distance = |r: Rect| {
-            let (low, high) = axis.span(r);
-            (low - near).max(near - high).max(0.0)
-        };
-        let rects: Vec<Rect> = (0..self.displays.len()).map(|i| self.canvas_rect(i)).collect();
-        let is_exposed = |r: Rect| {
-            let (low, high) = axis.span(r);
-            !rects.iter().any(|other| {
-                let (other_low, other_high) = axis.span(*other);
-                reach(*other) > reach(r) + 1.0 && other_low < high - 1.0 && low < other_high - 1.0
-            })
-        };
-        (0..rects.len())
-            .filter(|i| is_exposed(rects[*i]))
-            .min_by(|a, b| {
-                distance(rects[*a])
-                    .total_cmp(&distance(rects[*b]))
-                    .then(reach(rects[*b]).total_cmp(&reach(rects[*a])))
-            })
-            .unwrap_or(0)
-    }
-
     /// Keeps a position (OS coordinates) on this machine's desktop.
     pub fn clamp(&self, x: f32, y: f32) -> (f32, f32) {
         let (min_x, min_y, max_x, max_y) = self.local_bounds();
@@ -218,13 +177,6 @@ impl Axis {
     fn length(self, rect: Rect) -> f32 {
         let (low, high) = self.span(rect);
         high - low
-    }
-
-    fn offset(self, node: &PeerLayoutNode) -> f32 {
-        match self {
-            Self::X => node.offset_x,
-            Self::Y => node.offset_y,
-        }
     }
 }
 
@@ -401,36 +353,42 @@ impl VirtualLayout {
     ) {
         let axis = Axis::along(side);
         children.sort_by(|a, b| axis.middle(before[*a].bounds()).total_cmp(&axis.middle(before[*b].bounds())));
-        // Where each would like to start: centred on the monitor it is next to.
-        let mut starts = Vec::with_capacity(children.len());
-        let mut facing = Vec::with_capacity(children.len());
-        for child in &children {
-            let near = axis.middle(before[*child].bounds());
-            let monitor = before[parent].monitor_facing(side, near);
-            let moved = axis.offset(&self.nodes[parent]) - axis.offset(&before[parent]);
-            let middle = axis.middle(before[parent].canvas_rect(monitor)) + moved;
-            let own = before[*child].monitor_facing(side.opposite(), axis.middle(before[parent].canvas_rect(monitor)));
-            let (low, _) = axis.span(before[*child].bounds());
-            starts.push(middle - (axis.middle(before[*child].canvas_rect(own)) - low));
-            facing.push((monitor, middle));
-        }
-        // Several next to the same monitor share it: centre them as a group.
-        for group in 0..facing.len() {
-            let members: Vec<usize> = (0..facing.len()).filter(|i| facing[*i].0 == facing[group].0).collect();
-            if members.len() < 2 || members[0] != group {
-                continue;
-            }
-            let total: f32 = members.iter().map(|i| axis.length(before[children[*i]].bounds())).sum();
-            let mut start = facing[group].1 - total / 2.0;
-            for i in members {
-                starts[i] = start;
-                start += axis.length(before[children[i]].bounds());
-            }
-        }
-        for (child, start) in children.into_iter().zip(starts) {
+        // Together they are centred on the whole neighbour, which is one box on the map.
+        let total: f32 = children.iter().map(|i| axis.length(before[*i].bounds())).sum();
+        let mut start = axis.middle(self.nodes[parent].bounds()) - total / 2.0;
+        for child in children {
             self.put_beside(child, parent, side, start, placed);
             placed.push(child);
+            start += axis.length(before[child].bounds());
         }
+    }
+
+    /// Slides the machines left and right of the host up or down until `wanted`,
+    /// a place above or below the host, is free. Says how far, without doing it.
+    fn slide_sides_away(&self, wanted: Rect, side: ScreenEdge, placed: &[usize]) -> Option<(f32, Vec<(usize, f32)>)> {
+        let host = self.nodes[placed[0]].bounds();
+        let mut rects: Vec<Rect> = placed.iter().map(|i| self.nodes[*i].bounds()).collect();
+        let mut slides = Vec::new();
+        for (rect, &node) in rects.iter_mut().zip(placed).skip(1) {
+            if !overlaps(*rect, wanted) {
+                continue;
+            }
+            let by = match side {
+                ScreenEdge::Bottom => host.3 - rect.3,
+                ScreenEdge::Top => host.1 - rect.1,
+                ScreenEdge::Left | ScreenEdge::Right => return None,
+            };
+            *rect = (rect.0, rect.1 + by, rect.2, rect.3 + by);
+            let shared = rect.3.min(host.3) - rect.1.max(host.1);
+            if shared < (rect.3 - rect.1).min(host.3 - host.1) / 3.0 {
+                return None;
+            }
+            slides.push((node, by));
+        }
+        rects.push(wanted);
+        let clear = (0..rects.len()).all(|i| rects[..i].iter().all(|other| !overlaps(rects[i], *other)));
+        let furthest = slides.iter().map(|(_, by)| by.abs()).fold(0.0, f32::max);
+        clear.then_some((furthest, slides))
     }
 
     /// Puts `child` against `side` of `parent`, as close to `start` along that
@@ -461,8 +419,19 @@ impl VirtualLayout {
                 [low - length, high]
             }))
             .filter(|at| *at + length - low >= shared && high - *at >= shared && free(*at))
-            .min_by(|a, b| (a - start).abs().total_cmp(&(b - start).abs()))
-            .unwrap_or(start);
+            .min_by(|a, b| (a - start).abs().total_cmp(&(b - start).abs()));
+        // Being centred under the host matters more than the others being level,
+        // unless they would have to go further than this one.
+        let slide = if along != Some(start) && parent == placed[0] {
+            self.slide_sides_away(rect(start), side, placed)
+                .filter(|(furthest, _)| along.is_none_or(|at| *furthest <= (at - start).abs()))
+        } else {
+            None
+        };
+        let along = if slide.is_some() { start } else { along.unwrap_or(start) };
+        for (node, by) in slide.into_iter().flat_map(|(_, slides)| slides) {
+            self.nodes[node].offset_y += by;
+        }
         let (x, y, ..) = rect(along);
         let node = &mut self.nodes[child];
         node.offset_x += x - own.0;
@@ -841,7 +810,7 @@ pub(crate) mod tests {
 
     #[test]
     fn arranging_makes_room_where_centred_machines_would_overlap() {
-        // C reaches below A, and D is too wide to be centred under A.
+        // C reaches 270 below A, and D is wider than A: C goes up, D stays centred.
         let mut layout = VirtualLayout::new();
         let a = make_node("A", 1500.0, 900.0, 0.0, 0.0);
         let c = make_node("C", 2560.0, 1440.0, 1500.0, 0.0);
@@ -850,28 +819,52 @@ pub(crate) mod tests {
         layout.nodes.extend([a, c, d]);
         layout.auto_arrange(ids[0]);
         assert_no_overlap(&layout);
-        let t = layout.check_edge_crossing(ids[0], 700.0, 899.0, 0.0, 3.0).unwrap();
-        assert_eq!(t.target_peer, ids[2]);
+        assert_eq!(middle(&layout, ids[2]).0, 750.0);
+        assert_eq!(layout.node(ids[1]).unwrap().bounds().3, 900.0);
         let once = offsets(&layout);
         layout.auto_arrange(ids[0]);
         assert_eq!(offsets(&layout), once);
     }
 
     #[test]
-    fn arranging_centres_on_the_monitor_next_door_and_keeps_chains_and_stacks() {
-        // Two monitors on the host; the Mac was left hanging at a low corner.
+    fn arranging_centres_on_all_the_monitors_of_a_machine() {
+        // Two monitors on the host, everyone around it crooked.
         let mut layout = VirtualLayout::new();
         let mut host = make_node("Host", 1920.0, 1080.0, 0.0, 0.0);
-        host.displays.push(DisplayInfo { id: 2, x: -1920.0, y: -104.0, is_primary: false, ..host.displays[0].clone() });
-        let mac = make_node("Mac", 1500.0, 900.0, -3420.0, 730.0);
-        let far = make_node("Far", 1000.0, 800.0, -4420.0, 900.0);
+        host.displays.push(DisplayInfo { id: 2, x: -1920.0, y: -100.0, is_primary: false, ..host.displays[0].clone() });
+        let mac = make_node("Mac", 1500.0, 900.0, -3420.0, 80.0);
+        let laptop = make_node("Laptop", 2200.0, 1240.0, 1920.0, -70.0);
+        let mini = make_node("Mini", 2560.0, 1600.0, -530.0, 1080.0);
+        let ids = [host.peer_id, mac.peer_id, laptop.peer_id, mini.peer_id];
+        layout.nodes.extend([host, mac, laptop, mini]);
+        layout.auto_arrange(ids[0]);
+        assert_eq!(middle(&layout, ids[1]), (-2670.0, 490.0));
+        assert_eq!(middle(&layout, ids[2]), (3020.0, 490.0));
+        assert_eq!(middle(&layout, ids[3]), (0.0, 1880.0));
+        assert_no_overlap(&layout);
+        // Both monitors lead down to it, though one ends higher than the other.
+        for (x, y) in [(-500.0, 979.0), (500.0, 1079.0)] {
+            let t = layout.check_edge_crossing(ids[0], x, y, 0.0, 3.0).unwrap();
+            assert_eq!(t.target_peer, ids[3]);
+        }
+        let once = offsets(&layout);
+        layout.auto_arrange(ids[0]);
+        assert_eq!(offsets(&layout), once);
+    }
+
+    #[test]
+    fn arranging_keeps_chains_and_stacks() {
+        let mut layout = VirtualLayout::new();
+        let host = make_node("Host", 1920.0, 1080.0, 0.0, 0.0);
+        let mac = make_node("Mac", 1500.0, 900.0, -1500.0, 730.0);
+        let far = make_node("Far", 1000.0, 800.0, -2500.0, 900.0);
         let upper = make_node("Upper", 1000.0, 500.0, 1920.0, -100.0);
         let lower = make_node("Lower", 1000.0, 600.0, 1920.0, 420.0);
         let ids = [host.peer_id, mac.peer_id, far.peer_id, upper.peer_id, lower.peer_id];
         layout.nodes.extend([host, mac, far, upper, lower]);
         layout.auto_arrange(ids[0]);
-        assert_eq!(middle(&layout, ids[1]), (-2670.0, 436.0), "level with the left monitor");
-        assert_eq!(middle(&layout, ids[2]), (-3920.0, 436.0), "still beyond the Mac");
+        assert_eq!(middle(&layout, ids[1]), (-750.0, 540.0));
+        assert_eq!(middle(&layout, ids[2]), (-2000.0, 540.0), "still beyond the Mac");
         let (upper, lower) = (layout.node(ids[3]).unwrap().bounds(), layout.node(ids[4]).unwrap().bounds());
         assert_eq!((upper.1, upper.3, lower.1, lower.3), (-10.0, 490.0, 490.0, 1090.0));
         assert_no_overlap(&layout);

@@ -84,6 +84,7 @@ screenshots also need *Screen Recording* permission.
 - The PIN is never sent. Both sides prove they know it (SPAKE2). It works once, and
   five wrong attempts replace it and lock pairing for a minute.
 - Updates are installed only if they are signed with NoBorder's release key.
+  To look for one, right-click the tray icon and choose **Check for updates**.
 
 ## Limits
 
