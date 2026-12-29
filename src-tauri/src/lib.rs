@@ -5,7 +5,8 @@ mod updater;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use coordinator::{AppSettings, Config, Coordinator, DashboardStateDto, UiEvent};
 use noborder_core::PeerId;
@@ -19,6 +20,8 @@ use tauri::{
 use uuid::Uuid;
 
 const MAIN_WINDOW: &str = "main";
+/// Strangers on the network must not be able to keep popping the window open.
+const PAIR_WINDOW_COOLDOWN: Duration = Duration::from_secs(30);
 
 struct AppState {
     coord: Arc<Coordinator>,
@@ -160,6 +163,25 @@ fn open_main_window(app: &AppHandle) {
         let _ = win.set_focus();
         return;
     }
+    create_main_window(app, true);
+}
+
+/// Shows a pairing request even if the app sits in the tray, without taking the
+/// keyboard away from whatever the user is typing in.
+fn show_pair_request(app: &AppHandle, last_opened: &Mutex<Option<Instant>>) {
+    if let Some(win) = app.get_webview_window(MAIN_WINDOW) {
+        let _ = win.request_user_attention(Some(tauri::UserAttentionType::Critical));
+        return;
+    }
+    let mut last = last_opened.lock().unwrap_or_else(|e| e.into_inner());
+    if last.is_some_and(|at| at.elapsed() < PAIR_WINDOW_COOLDOWN) {
+        return;
+    }
+    *last = Some(Instant::now());
+    create_main_window(app, false);
+}
+
+fn create_main_window(app: &AppHandle, focused: bool) {
     let app = app.clone();
     // Off the event-loop thread: creating a WebView from it deadlocks on Windows.
     tauri::async_runtime::spawn(async move {
@@ -170,11 +192,17 @@ fn open_main_window(app: &AppHandle) {
         let state = serde_json::to_string(&app.state::<AppState>().coord.snapshot())
             .unwrap_or_else(|_| "null".into());
         let built = WebviewWindowBuilder::from_config(&app, config).and_then(|b| {
-            b.initialization_script(format!("window.__NOBORDER_STATE__ = {state};"))
+            b.focused(focused)
+                .initialization_script(format!("window.__NOBORDER_STATE__ = {state};"))
                 .build()
         });
         match built {
-            Ok(_) => app.state::<AppState>().coord.set_ui_visible(true),
+            Ok(win) => {
+                if !focused {
+                    let _ = win.request_user_attention(Some(tauri::UserAttentionType::Critical));
+                }
+                app.state::<AppState>().coord.set_ui_visible(true);
+            }
             Err(e) => tracing::warn!("Could not open the window: {}", e),
         }
     });
@@ -198,7 +226,12 @@ fn start_coordinator(app: &AppHandle) -> anyhow::Result<Arc<Coordinator>> {
         .unwrap_or_else(|| std::env::temp_dir().join("NoBorder-clipboard"));
 
     let ui = app.clone();
+    let pair_window_opened = Mutex::new(None);
     let on_ui_event = Box::new(move |event| {
+        if matches!(event, UiEvent::PairRequest) {
+            show_pair_request(&ui, &pair_window_opened);
+            return;
+        }
         // Nobody to tell while we sit in the tray.
         if ui.get_webview_window(MAIN_WINDOW).is_none() {
             return;
@@ -209,6 +242,7 @@ fn start_coordinator(app: &AppHandle) -> anyhow::Result<Arc<Coordinator>> {
                     let _ = ui.emit("noborder://state", state.coord.snapshot());
                 }
             }
+            UiEvent::PairRequest => {}
             UiEvent::FileProgress(progress) => {
                 let _ = ui.emit("noborder://file-progress", progress);
             }
@@ -314,6 +348,8 @@ pub fn run() {
             tauri::RunEvent::Exit => {
                 noborder_input::stop_capture();
                 noborder_input::release_all_modifiers();
+                let coord = Arc::clone(&app.state::<AppState>().coord);
+                tauri::async_runtime::block_on(coord.shutdown());
             }
             _ => {}
         });

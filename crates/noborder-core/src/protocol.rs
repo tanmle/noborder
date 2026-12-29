@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Bump on any wire-format change; peers with different versions refuse to pair.
-pub const PROTOCOL_VERSION: u16 = 3;
+pub const PROTOCOL_VERSION: u16 = 4;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PeerId(pub Uuid);
@@ -119,6 +119,21 @@ pub enum DatagramPacket {
         dy: f32,
         is_pixel: bool,
     },
+    /// Sent while controlling the receiver, which answers at once with `Pong`.
+    /// Silence means it is gone, long before the connection itself times out.
+    Ping,
+    Pong,
+}
+
+/// How a connecting machine asks to be let in.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum PairAuth {
+    /// Already paired: the certificate is all the proof needed.
+    Reconnect,
+    /// Opening message of a SPAKE2 exchange over the listener's PIN.
+    Pin { message: Vec<u8> },
+    /// Both users compare a code. Commits to the nonce revealed later.
+    Approval { commitment: [u8; 32] },
 }
 
 /// Reliable ordered messages (QUIC stream) for handshake, keys, clicks, clipboard & files.
@@ -135,11 +150,14 @@ pub enum ControlPacket {
         peer_id: PeerId,
         name: String,
         os: OsKind,
-        pin_hmac: [u8; 32],
+        auth: PairAuth,
     },
     PairResponse {
         accepted: bool,
         reason: Option<String>,
+        /// With a PIN: shows that the listener knows it too. Keep this last, so
+        /// older versions can still read the reason they were refused.
+        proof: Option<[u8; 32]>,
     },
     /// The sender takes control of the receiver; place the cursor at `(x, y)`.
     EnterScreen {
@@ -148,9 +166,14 @@ pub enum ControlPacket {
         y: f32,
     },
     LeaveScreen,
+    /// Carries its own position: the motion before it may still be on its way,
+    /// or lost.
     MouseButton {
+        seq: u32,
         button: MouseBtn,
         pressed: bool,
+        x: f32,
+        y: f32,
     },
     KeyEvent {
         key: KeyCode,
@@ -194,6 +217,16 @@ pub enum ControlPacket {
     DisplaysChanged {
         displays: Vec<DisplayInfo>,
     },
+    /// Listener's half of the pairing exchange: its SPAKE2 message, or its nonce.
+    PairChallenge {
+        data: Vec<u8>,
+    },
+    /// Connecting side's answer: its PIN proof, or the nonce it committed to.
+    PairAnswer {
+        data: [u8; 32],
+    },
+    /// The user of the connecting machine says the codes match.
+    PairConfirmed,
 }
 
 impl ControlPacket {

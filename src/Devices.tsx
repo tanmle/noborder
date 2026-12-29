@@ -103,19 +103,27 @@ export function Devices({
       {state.pending_pairs.map((req) => (
         <div key={req.peer_id} className="row row-ask">
           <div className="row-text">
-            <span className="row-name">{req.name} wants to connect</span>
+            <span className="row-name">
+              {req.incoming ? `${req.name} wants to connect` : `Connecting to ${req.name}`}
+            </span>
             <span className="row-sub">
               {OS_LABEL[req.os]} · {req.addr}
             </span>
+            <span className="pin-code ask-code">
+              {req.code.slice(0, 3)} {req.code.slice(3)}
+            </span>
+            <span className="row-sub">
+              Continue only if {req.name} shows this same code. Confirm on both machines.
+            </span>
           </div>
           <button className="btn" onClick={() => run("respond_to_pair", { peerId: req.peer_id, accept: false })}>
-            Deny
+            {req.incoming ? "Deny" : "Cancel"}
           </button>
           <button
             className="btn btn-primary"
             onClick={() => run("respond_to_pair", { peerId: req.peer_id, accept: true })}
           >
-            Allow
+            {req.incoming ? "Allow" : "Codes match"}
           </button>
         </div>
       ))}
@@ -205,7 +213,7 @@ export function Devices({
                 )}
                 <span className={error && !d.connected ? "row-sub is-warn" : "row-sub"}>
                   {d.connected
-                    ? `${OS_LABEL[d.os]} · Connected${d.rtt_ms != null ? ` · ${d.rtt_ms.toFixed(1)} ms` : ""}`
+                    ? `${OS_LABEL[d.os]} · ${d.responding ? "Connected" : "Not responding"}${d.responding && d.rtt_ms != null ? ` · ${d.rtt_ms.toFixed(1)} ms` : ""}`
                     : working
                     ? busy.note
                     : error ?? `${OS_LABEL[d.os]} · ${d.trusted ? "Paired, not connected" : "Not paired yet"}`}

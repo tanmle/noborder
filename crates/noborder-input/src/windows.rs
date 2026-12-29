@@ -787,7 +787,18 @@ mod tests {
         let hwnd = (0..100)
             .map(|_| {
                 std::thread::sleep(Duration::from_millis(20));
-                unsafe { FindWindowW(class.as_ptr(), std::ptr::null()) }
+                // An installed NoBorder running on this machine has the same window.
+                let mut hwnd = std::ptr::null_mut();
+                loop {
+                    hwnd = unsafe {
+                        FindWindowExW(std::ptr::null_mut(), hwnd, class.as_ptr(), std::ptr::null())
+                    };
+                    let mut owner = 0;
+                    unsafe { GetWindowThreadProcessId(hwnd, &mut owner) };
+                    if hwnd.is_null() || owner == std::process::id() {
+                        return hwnd;
+                    }
+                }
             })
             .find(|hwnd| !hwnd.is_null())
             .expect("watcher window exists");

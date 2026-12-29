@@ -15,7 +15,7 @@ use noborder_core::{
 };
 use noborder_input::LocalInputEvent;
 use noborder_net::{
-    get_primary_lan_ip, BulkPacket, DiscoveredPeer, Fingerprint, Identity, MdnsDiscovery, NetEvent,
+    get_primary_lan_ip, write_atomic, BulkPacket, DiscoveredPeer, Fingerprint, Identity, MdnsDiscovery, NetEvent,
     NetNode, BULK_QUEUE,
 };
 use parking_lot::{Mutex, RwLock};
@@ -30,7 +30,11 @@ use crate::platform::Platform;
 /// bigger ones are for the explicit "send file" path.
 const MAX_CLIPBOARD_FILES: usize = 64;
 const MAX_CLIPBOARD_FILES_BYTES: u64 = 100 * 1024 * 1024;
-const LOCK_CHECK_INTERVAL: Duration = Duration::from_millis(250);
+/// While we control a peer: how often it is checked on...
+const WATCH_INTERVAL: Duration = Duration::from_millis(100);
+/// ...and how long it may stay silent before the mouse and keyboard come home.
+/// Wi-Fi hiccups are shorter; waiting for the connection to time out takes 15 s.
+const SILENCE_LIMIT: Duration = Duration::from_millis(800);
 /// Waits between attempts to get a dropped trusted peer back (about 5 minutes
 /// in total; after that, discovery reconnects when the peer shows up again).
 const RECONNECT_DELAYS_SECS: [u64; 11] = [1, 2, 4, 8, 15, 30, 30, 30, 60, 60, 60];
@@ -88,6 +92,8 @@ pub struct PeerStatusDto {
     pub name: String,
     pub os: OsKind,
     pub connected: bool,
+    /// False while it is connected but has stopped answering.
+    pub responding: bool,
     pub rtt_ms: Option<f32>,
     pub addr: Option<String>,
 }
@@ -98,6 +104,10 @@ pub struct PendingPairDto {
     pub name: String,
     pub os: OsKind,
     pub addr: String,
+    /// Shown on both machines; the users check that it is the same.
+    pub code: String,
+    /// False when this machine is the one asking to connect.
+    pub incoming: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -124,6 +134,8 @@ pub struct DashboardStateDto {
 /// Something the window should show, if there is one.
 pub enum UiEvent {
     StateChanged,
+    /// Another machine asks to pair and someone has to answer soon.
+    PairRequest,
     FileProgress(FileTransferProgress),
 }
 
@@ -167,7 +179,14 @@ pub struct Coordinator {
     clipboard_synced: Mutex<HashMap<PeerId, u64>>,
     swallow_local: Arc<AtomicBool>,
     remote_controlled: AtomicBool,
-    /// Wakes the lock-screen watchdog, which only runs while we control a peer.
+    /// When control last moved to a peer, from which its silence is counted.
+    entered_at: Mutex<Instant>,
+    /// Connected peers that stopped answering. Control does not move to them.
+    unresponsive: Mutex<HashSet<PeerId>>,
+    /// Newest pointer packet applied per controlling peer. Motion travels on
+    /// an unordered lane, and late motion must not undo a newer position.
+    pointer_seq: Mutex<HashMap<PeerId, u32>>,
+    /// Wakes the watchdog, which only runs while there is a peer to watch.
     entered_remote: Notify,
     input_tx: mpsc::UnboundedSender<LocalInputEvent>,
     capture_running: AtomicBool,
@@ -176,6 +195,7 @@ pub struct Coordinator {
     epoch: Instant,
     port: u16,
     state_path: PathBuf,
+    save_lock: Mutex<()>,
 }
 
 impl Coordinator {
@@ -272,6 +292,9 @@ impl Coordinator {
             clipboard_synced: Mutex::new(HashMap::new()),
             swallow_local,
             remote_controlled: AtomicBool::new(false),
+            entered_at: Mutex::new(Instant::now()),
+            unresponsive: Mutex::new(HashSet::new()),
+            pointer_seq: Mutex::new(HashMap::new()),
             entered_remote: Notify::new(),
             input_tx,
             capture_running: AtomicBool::new(capture_running),
@@ -280,6 +303,7 @@ impl Coordinator {
             epoch: Instant::now(),
             port,
             state_path,
+            save_lock: Mutex::new(()),
         });
 
         // Discovery updates, and auto-connect to trusted peers that appear.
@@ -308,17 +332,13 @@ impl Coordinator {
             }
         });
 
-        // If this machine locks while it controls another one, come home.
+        // Come home if this machine locks, or the one it controls goes silent.
         let c = Arc::clone(&coord);
         tokio::spawn(async move {
             loop {
                 c.entered_remote.notified().await;
-                while c.router.read().is_remote() {
-                    if c.platform.is_screen_locked() {
-                        c.return_home(None);
-                        c.state_changed();
-                    }
-                    tokio::time::sleep(LOCK_CHECK_INTERVAL).await;
+                while c.watch_peers() {
+                    tokio::time::sleep(WATCH_INTERVAL).await;
                 }
             }
         });
@@ -363,6 +383,7 @@ impl Coordinator {
                 d
             })
             .collect();
+        let unresponsive = self.unresponsive.lock();
         let peers = self
             .peers
             .read()
@@ -372,10 +393,12 @@ impl Coordinator {
                 name: named(id.0, &peer.name),
                 os: peer.os,
                 connected: true,
+                responding: !unresponsive.contains(id),
                 rtt_ms: self.net.rtt_ms(*id),
                 addr: Some(peer.addr.to_string()),
             })
             .collect();
+        drop(unresponsive);
         let mut layout = self.layout.read().clone();
         for node in &mut layout.nodes {
             node.name = named(node.peer_id.0, &node.name);
@@ -560,11 +583,18 @@ impl Coordinator {
         stream.finish()
     }
 
+    /// Tells the other machines we are leaving, so none of them is left waiting.
+    pub async fn shutdown(&self) {
+        self.net.shutdown().await;
+    }
+
     fn state_changed(&self) {
         (self.on_ui_event)(UiEvent::StateChanged);
     }
 
     fn save_state(&self) {
+        // Held while collecting too, so an older state never lands on a newer one.
+        let _saving = self.save_lock.lock();
         let state = PersistedState {
             self_id: self.self_id.0,
             trusted: self.net.trusted_peers().into_iter().map(|(id, fp)| (id.0, fp)).collect(),
@@ -573,7 +603,9 @@ impl Coordinator {
             layout_offsets: self.layout_offsets.read().clone(),
         };
         if let Ok(json) = serde_json::to_string_pretty(&state) {
-            let _ = std::fs::write(&self.state_path, json);
+            if let Err(e) = write_atomic(&self.state_path, json.as_bytes()) {
+                warn!("Could not save the settings: {}", e);
+            }
         }
     }
 
@@ -585,6 +617,60 @@ impl Coordinator {
         self.settings.read().auto_connect
             && self.net.is_trusted(peer)
             && !self.manually_disconnected.read().contains(&peer)
+    }
+
+    /// One round of the watchdog. False once there is nobody left to watch.
+    fn watch_peers(&self) -> bool {
+        let active = self.router.read().active();
+        let controlling = active != self.self_id;
+        if controlling && self.platform.is_screen_locked() {
+            self.return_home(None);
+            self.state_changed();
+            return true;
+        }
+
+        // Those that fell silent are kept an eye on until they answer or drop.
+        let recovered = {
+            let mut unresponsive = self.unresponsive.lock();
+            let before = unresponsive.len();
+            unresponsive.retain(|peer| {
+                let _ = self.net.send_datagram(*peer, &DatagramPacket::Ping);
+                self.net.silent_for(*peer).is_some_and(|silence| silence > SILENCE_LIMIT)
+            });
+            unresponsive.len() != before
+        };
+        if recovered {
+            self.state_changed();
+        }
+
+        if controlling {
+            let _ = self.net.send_datagram(active, &DatagramPacket::Ping);
+            let since_entered = self.entered_at.lock().elapsed();
+            let silence = self.net.silent_for(active).map_or(Duration::ZERO, |s| s.min(since_entered));
+            if silence > SILENCE_LIMIT {
+                warn!("The controlled machine went silent; taking input back");
+                self.unresponsive.lock().insert(active);
+                self.return_home(self.home_center());
+                self.state_changed();
+            }
+        }
+        controlling || !self.unresponsive.lock().is_empty()
+    }
+
+    fn home_center(&self) -> Option<(f32, f32)> {
+        self.layout.read().node(self.self_id).map(|n| n.primary_center())
+    }
+
+    /// Whether pointer packet `seq` is newer than what `from` last sent.
+    fn is_newest_pointer(&self, from: PeerId, seq: u32) -> bool {
+        let mut newest = self.pointer_seq.lock();
+        let is_newer = newest
+            .get(&from)
+            .map_or(true, |last| (seq.wrapping_sub(*last) as i32) > 0);
+        if is_newer {
+            newest.insert(from, seq);
+        }
+        is_newer
     }
 
     /// Gives local input back to this machine.
@@ -611,12 +697,22 @@ impl Coordinator {
             x,
             y,
         };
+        *self.entered_at.lock() = Instant::now();
         let _ = self.net.send_control(peer, enter);
         self.push_clipboard(peer);
     }
 
     fn apply_route(self: &Arc<Self>, action: RouteAction) {
         match action {
+            RouteAction::Enter { peer, .. } if self.unresponsive.lock().contains(&peer) => {
+                self.router.write().reset_to_local(self.now_ms());
+                return;
+            }
+            RouteAction::Hop { from, to, .. } if self.unresponsive.lock().contains(&to) => {
+                self.router.write().reset_to_local(self.now_ms());
+                self.land_home(self.home_center());
+                let _ = self.net.send_control(from, ControlPacket::LeaveScreen);
+            }
             RouteAction::None => return,
             RouteAction::Move { peer, x, y } => {
                 let seq = self.seq.fetch_add(1, Ordering::Relaxed);
@@ -689,9 +785,10 @@ impl Coordinator {
                     self.buttons_mask.fetch_and(!bit, Ordering::Relaxed);
                 }
                 if is_remote {
-                    let _ = self
-                        .net
-                        .send_control(active, ControlPacket::MouseButton { button, pressed });
+                    let (x, y) = self.router.read().remote_pos();
+                    let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+                    let click = ControlPacket::MouseButton { seq, button, pressed, x, y };
+                    let _ = self.net.send_control(active, click);
                 }
             }
             LocalInputEvent::MouseScroll { dx, dy, is_pixel } => {
@@ -745,23 +842,36 @@ impl Coordinator {
 
     fn handle_net_event(self: &Arc<Self>, ev: NetEvent) {
         match ev {
-            NetEvent::IncomingPairRequest {
+            NetEvent::PairPrompt {
                 peer_id,
                 name,
                 os,
                 addr,
+                code,
+                incoming,
             } => {
                 let peer_id = peer_id.0.to_string();
-                let mut pending = self.pending_pairs.write();
-                if !pending.iter().any(|p| p.peer_id == peer_id) {
+                {
+                    let mut pending = self.pending_pairs.write();
+                    pending.retain(|p| p.peer_id != peer_id);
                     pending.push(PendingPairDto {
                         peer_id,
                         name,
                         os,
                         addr: addr.to_string(),
+                        code,
+                        incoming,
                     });
                 }
+                if incoming {
+                    (self.on_ui_event)(UiEvent::PairRequest);
+                }
             }
+            NetEvent::PairPromptClosed { peer_id } => {
+                let peer_id = peer_id.0.to_string();
+                self.pending_pairs.write().retain(|p| p.peer_id != peer_id);
+            }
+            NetEvent::PinChanged => {}
             NetEvent::PairSuccess { .. } => self.save_state(),
             NetEvent::PeerConnected {
                 peer_id,
@@ -771,6 +881,8 @@ impl Coordinator {
                 addr,
             } => {
                 self.manually_disconnected.write().remove(&peer_id);
+                // A restarted peer counts from the beginning again.
+                self.pointer_seq.lock().remove(&peer_id);
                 let saved_offset = self.layout_offsets.read().get(&peer_id.0).copied();
                 {
                     let mut layout = self.layout.write();
@@ -821,18 +933,24 @@ impl Coordinator {
                 }
                 self.layout.write().remove_node(peer_id);
                 self.clipboard_synced.lock().remove(&peer_id);
+                self.unresponsive.lock().remove(&peer_id);
                 for aborted in self.files.abort_from(peer_id) {
                     (self.on_ui_event)(UiEvent::FileProgress(aborted));
                 }
                 let last_addr = self.peers.write().remove(&peer_id).map(|p| p.addr);
                 self.reconnect(peer_id, last_addr);
             }
-            NetEvent::Datagram { packet, .. } => {
+            NetEvent::Datagram { from, packet } => {
                 match packet {
-                    DatagramPacket::MouseMoveAbs { x, y, .. } => self.platform.move_cursor(x, y),
+                    DatagramPacket::MouseMoveAbs { seq, x, y } => {
+                        if self.is_newest_pointer(from, seq) {
+                            self.platform.move_cursor(x, y);
+                        }
+                    }
                     DatagramPacket::MouseScroll { dx, dy, is_pixel, .. } => {
                         self.platform.scroll(dx, dy, is_pixel)
                     }
+                    DatagramPacket::Ping | DatagramPacket::Pong => {}
                 }
                 return;
             }
@@ -863,7 +981,11 @@ impl Coordinator {
                         node.displays = displays;
                     }
                 }
-                ControlPacket::MouseButton { button, pressed } => {
+                ControlPacket::MouseButton { seq, button, pressed, x, y } => {
+                    // Marks older motion as outdated. If newer motion was already
+                    // applied, the next packet puts the cursor back there.
+                    self.is_newest_pointer(from, seq);
+                    self.platform.move_cursor(x, y);
                     self.platform.mouse_button(button, pressed);
                     return;
                 }
@@ -1071,16 +1193,32 @@ fn open_clipboard_files(paths: &[PathBuf]) -> Result<Vec<OutgoingFile>> {
 }
 
 fn load_persisted_state(path: &Path) -> PersistedState {
-    let mut state = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|raw| serde_json::from_str::<PersistedState>(&raw).ok())
-        .unwrap_or_else(|| PersistedState {
-            self_id: Uuid::new_v4(),
-            trusted: HashMap::new(),
-            settings: AppSettings::default(),
-            aliases: HashMap::new(),
-            layout_offsets: HashMap::new(),
-        });
+    let read = |path: &Path| {
+        let raw = std::fs::read(path).ok()?;
+        serde_json::from_slice::<PersistedState>(&raw).ok().map(|state| (raw, state))
+    };
+    // The backup is the last state that loaded. Without one, a damaged file
+    // would cost this machine its identity and everything paired with it.
+    let backup = path.with_extension("json.bak");
+    let loaded = match read(path) {
+        Some((raw, state)) => {
+            if let Err(e) = write_atomic(&backup, &raw) {
+                warn!("Could not back up the settings: {}", e);
+            }
+            Some(state)
+        }
+        None => read(&backup).map(|(_, state)| {
+            warn!("The settings file is missing or damaged; using its backup");
+            state
+        }),
+    };
+    let mut state = loaded.unwrap_or_else(|| PersistedState {
+        self_id: Uuid::new_v4(),
+        trusted: HashMap::new(),
+        settings: AppSettings::default(),
+        aliases: HashMap::new(),
+        layout_offsets: HashMap::new(),
+    });
     // The alias is the only user-chosen name; otherwise follow the current hostname.
     state.settings.device_name = state
         .aliases

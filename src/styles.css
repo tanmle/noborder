@@ -144,6 +144,11 @@ input {
   user-select: text;
 }
 
+.ask-code {
+  font-size: 20px;
+  margin: 4px 0;
+}
+
 .body {
   flex: 1;
   min-height: 0;

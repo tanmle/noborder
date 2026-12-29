@@ -231,7 +231,11 @@ async fn settle() {
 
 /// Pairs with B's PIN and puts B to the right of A on both machines.
 async fn pair(a: &Machine, b: &Machine) {
-    a.coord.pair_with_peer(b.addr(), Some(b.coord.pin())).await.unwrap();
+    pair_through(b.addr(), a, b).await;
+}
+
+async fn pair_through(addr: SocketAddr, a: &Machine, b: &Machine) {
+    a.coord.pair_with_peer(addr, Some(b.coord.pin())).await.unwrap();
     eventually("both machines to see each other", || {
         a.coord.snapshot().peers.len() == 1 && b.coord.snapshot().peers.len() == 1
     })
@@ -249,6 +253,40 @@ async fn cross_to(a: &Machine, b: &Machine) {
     tokio::time::sleep(Duration::from_millis(250)).await;
     a.mouse(1919.0, 540.0, 4.0, 0.0);
     eventually("A to take control of B", || a.controls(b) && a.os.swallowing()).await;
+}
+
+/// The network between two machines, which can be cut without either noticing.
+struct Cable {
+    addr: SocketAddr,
+    cut: Arc<AtomicBool>,
+}
+
+impl Cable {
+    async fn to(target: SocketAddr) -> Self {
+        let front = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let back = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        back.connect(target).await.unwrap();
+        let (addr, cut) = (front.local_addr().unwrap(), Arc::new(AtomicBool::new(false)));
+        let is_cut = Arc::clone(&cut);
+        tokio::spawn(async move {
+            let (mut out, mut home) = ([0u8; 65536], [0u8; 65536]);
+            let mut client = None;
+            loop {
+                tokio::select! {
+                    Ok((n, from)) = front.recv_from(&mut out) => {
+                        client = Some(from);
+                        if !is_cut.load(Ordering::Relaxed) { let _ = back.send(&out[..n]).await; }
+                    }
+                    Ok(n) = back.recv(&mut home) => {
+                        if let Some(client) = client.filter(|_| !is_cut.load(Ordering::Relaxed)) {
+                            let _ = front.send_to(&home[..n], client).await;
+                        }
+                    }
+                }
+            }
+        });
+        Self { addr, cut }
+    }
 }
 
 async fn come_home(a: &Machine) {
@@ -464,6 +502,96 @@ fn keys_and_buttons_are_released_when_the_controlling_machine_disconnects() {
 }
 
 #[test]
+fn input_comes_home_within_a_second_when_the_controlled_machine_goes_silent() {
+    run(async {
+        let (a, b) = (Machine::start().await, Machine::start().await);
+        let cable = Cable::to(b.addr()).await;
+        pair_through(cable.addr, &a, &b).await;
+        cross_to(&a, &b).await;
+        // An idle but healthy machine keeps control.
+        tokio::time::sleep(SILENCE_LIMIT * 2).await;
+        assert!(a.controls(&b));
+
+        cable.cut.store(true, Ordering::Relaxed);
+        let cut_at = Instant::now();
+        eventually("A to come home", || !a.os.swallowing()).await;
+        assert!(cut_at.elapsed() < Duration::from_millis(1200), "took {:?}", cut_at.elapsed());
+        assert!(!a.controls(&b) && !a.coord.snapshot().peers[0].responding);
+
+        // Its edge is closed until it answers again.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        a.mouse(1919.0, 540.0, 4.0, 0.0);
+        settle().await;
+        assert!(!a.os.swallowing() && !a.controls(&b));
+
+        cable.cut.store(false, Ordering::Relaxed);
+        eventually("B to answer again", || a.coord.snapshot().peers[0].responding).await;
+        cross_to(&a, &b).await;
+    });
+}
+
+#[test]
+fn a_click_lands_where_the_cursor_is_even_if_motion_was_lost_or_late() {
+    run(async {
+        let (a, b) = (Machine::start().await, Machine::start().await);
+        pair(&a, &b).await;
+        cross_to(&a, &b).await;
+        a.mouse(0.0, 0.0, 100.0, 10.0);
+        a.input(LocalInputEvent::MouseButton { button: MouseBtn::Left, pressed: true });
+        eventually("B to be clicked", || b.os.got(Injected::Button(MouseBtn::Left, true))).await;
+        let on_b = b.os.injected();
+        let click = on_b.iter().position(|i| *i == Injected::Button(MouseBtn::Left, true)).unwrap();
+        assert_eq!(on_b[click - 1], Injected::Move(116.0, 550.0));
+
+        // Motion older than the click arrives after it.
+        let late = DatagramPacket::MouseMoveAbs { seq: 1, x: 1.0, y: 2.0 };
+        a.coord.net.send_datagram(b.id(), &late).unwrap();
+        settle().await;
+        assert!(!b.os.got(Injected::Move(1.0, 2.0)));
+    });
+}
+
+#[test]
+fn approval_shows_the_same_code_on_both_machines_and_needs_both() {
+    run(async {
+        for (a_says, b_says) in [(true, true), (false, true), (true, false)] {
+            let (a, b) = (Arc::new(Machine::start().await), Machine::start().await);
+            let (asking, addr) = (Arc::clone(&a), b.addr());
+            let attempt = tokio::spawn(async move { asking.coord.pair_with_peer(addr, None).await });
+            let pending = |m: &Machine| m.coord.snapshot().pending_pairs;
+            eventually("both to be asked", || pending(&a).len() == 1 && pending(&b).len() == 1).await;
+            let (on_a, on_b) = (pending(&a).remove(0), pending(&b).remove(0));
+            assert_eq!(on_a.code, on_b.code);
+            assert!(!on_a.incoming && on_b.incoming);
+
+            b.coord.respond_to_pair(a.id(), b_says);
+            a.coord.respond_to_pair(b.id(), a_says);
+            assert_eq!(attempt.await.unwrap().is_ok(), a_says && b_says);
+            eventually("the questions to go away", || pending(&a).is_empty() && pending(&b).is_empty()).await;
+            for m in [&*a, &b] {
+                assert_eq!(m.coord.snapshot().trusted_peer_ids.len(), usize::from(a_says && b_says));
+            }
+        }
+    });
+}
+
+#[test]
+fn a_damaged_state_file_falls_back_to_the_last_good_one() {
+    let dir = std::env::temp_dir().join(format!("noborder-state-{}", Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("state.json");
+    let mut saved = load_persisted_state(&path);
+    saved.trusted.insert(Uuid::new_v4(), [7; 32]);
+    write_atomic(&path, &serde_json::to_vec(&saved).unwrap()).unwrap();
+    load_persisted_state(&path); // a normal start
+
+    std::fs::write(&path, b"{\"self_id\":").unwrap();
+    let loaded = load_persisted_state(&path);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert_eq!((loaded.self_id, loaded.trusted), (saved.self_id, saved.trusted));
+}
+
+#[test]
 fn locking_this_machine_brings_the_cursor_home() {
     run(async {
         let (a, b) = (Machine::start().await, Machine::start().await);
@@ -530,6 +658,7 @@ fn settings_survive_a_restart() {
 
     let loaded = load_persisted_state(&path);
     std::fs::remove_file(&path).unwrap();
+    std::fs::remove_file(path.with_extension("json.bak")).unwrap();
     assert_eq!(loaded.settings.receive_only, saved.settings.receive_only);
     assert!(!loaded.settings.swap_cmd_ctrl && !loaded.settings.sync_clipboard);
     assert!(loaded.settings.lock_to_current_screen);
@@ -552,6 +681,7 @@ fn state_file_from_v0_4_0_keeps_identity_and_settings_but_must_pair_again() {
     .unwrap();
     let loaded = load_persisted_state(&path);
     std::fs::remove_file(&path).unwrap();
+    std::fs::remove_file(path.with_extension("json.bak")).unwrap();
 
     assert_eq!(loaded.self_id, id);
     assert!(loaded.settings.receive_only && loaded.settings.auto_connect);

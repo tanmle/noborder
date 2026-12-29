@@ -33,6 +33,8 @@ export interface PeerStatus {
   name: string;
   os: Os;
   connected: boolean;
+  /** False while it is connected but has stopped answering. */
+  responding: boolean;
   rtt_ms: number | null;
   addr: string | null;
 }
@@ -42,6 +44,10 @@ export interface PendingPair {
   name: string;
   os: Os;
   addr: string;
+  /** Shown on both machines; the users check that it is the same. */
+  code: string;
+  /** False when this machine is the one asking to connect. */
+  incoming: boolean;
 }
 
 export interface AppSettings {
@@ -122,6 +128,7 @@ export interface Device {
   name: string;
   os: Os;
   connected: boolean;
+  responding: boolean;
   rtt_ms: number | null;
   connectAddr: string | null;
   trusted: boolean;
@@ -141,6 +148,7 @@ export function listDevices(state: DashboardState): Device[] {
       name: d.name,
       os: d.os,
       connected: false,
+      responding: true,
       rtt_ms: null,
       connectAddr: `${d.addr}:${d.port}`,
       trusted: state.trusted_peer_ids.includes(d.peer_id),
@@ -152,6 +160,7 @@ export function listDevices(state: DashboardState): Device[] {
       name: p.name,
       os: p.os,
       connected: p.connected,
+      responding: p.responding,
       rtt_ms: p.rtt_ms,
       connectAddr: byId.get(p.peer_id)?.connectAddr ?? p.addr,
       trusted: state.trusted_peer_ids.includes(p.peer_id),

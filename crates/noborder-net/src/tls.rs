@@ -10,6 +10,8 @@ use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 use sha2::{Digest, Sha256};
 
+use crate::storage::write_atomic;
+
 /// SHA-256 of a machine's certificate. Pairing pins it to the machine's peer id.
 pub type Fingerprint = [u8; 32];
 
@@ -41,8 +43,8 @@ impl Identity {
             });
         }
         let identity = Self::generate()?;
-        std::fs::write(&cert_path, identity.cert.as_ref())
-            .and_then(|_| std::fs::write(&key_path, identity.key.secret_pkcs8_der()))
+        write_atomic(&cert_path, identity.cert.as_ref())
+            .and_then(|_| write_atomic(&key_path, identity.key.secret_pkcs8_der()))
             .with_context(|| format!("Could not store the device identity in {}", dir.display()))?;
         Ok(identity)
     }
