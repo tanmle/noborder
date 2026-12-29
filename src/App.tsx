@@ -124,7 +124,7 @@ function TransferLine({ transfer }: { transfer: FileProgress }) {
 }
 
 export default function App() {
-  const [state, setState] = useState<DashboardState | null>(null);
+  const [state, setState] = useState<DashboardState | null>(window.__NOBORDER_STATE__ ?? null);
   const [view, setView] = useState<"home" | "settings">("home");
   const [transfers, setTransfers] = useState<FileProgress[]>([]);
   const [dropPeerId, setDropPeerId] = useState<string | null>(null);
@@ -186,7 +186,11 @@ export default function App() {
   }, []);
 
   if (!state) {
-    return <div className="shell starting">Starting NoBorder…</div>;
+    return (
+      <div className="starting" role="status" aria-label="Starting NoBorder">
+        <span className="spinner" />
+      </div>
+    );
   }
 
   if (view === "settings") {

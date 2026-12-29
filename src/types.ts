@@ -88,6 +88,13 @@ export interface FileProgress {
   error: string | null;
 }
 
+declare global {
+  interface Window {
+    /** The state when the window was created, set by the Rust side before the page loads. */
+    __NOBORDER_STATE__?: DashboardState | null;
+  }
+}
+
 export interface DashboardState {
   version: string;
   self_id: string;

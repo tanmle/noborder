@@ -166,7 +166,13 @@ fn open_main_window(app: &AppHandle) {
         let Some(config) = app.config().app.windows.iter().find(|w| w.label == MAIN_WINDOW) else {
             return;
         };
-        let built = WebviewWindowBuilder::from_config(&app, config).and_then(|b| b.build());
+        // Handing the page its state up front lets the first paint be the dashboard.
+        let state = serde_json::to_string(&app.state::<AppState>().coord.snapshot())
+            .unwrap_or_else(|_| "null".into());
+        let built = WebviewWindowBuilder::from_config(&app, config).and_then(|b| {
+            b.initialization_script(format!("window.__NOBORDER_STATE__ = {state};"))
+                .build()
+        });
         match built {
             Ok(_) => app.state::<AppState>().coord.set_ui_visible(true),
             Err(e) => tracing::warn!("Could not open the window: {}", e),
