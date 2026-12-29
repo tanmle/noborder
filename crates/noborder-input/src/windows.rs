@@ -8,18 +8,20 @@ use noborder_core::{DisplayInfo, KeyCode, Modifiers, MouseBtn};
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
 use tracing::{error, info};
-use windows_sys::Win32::Foundation::{BOOL, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{BOOL, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
+    CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject, EnumDisplayMonitors, GetDC,
+    GetDIBits, GetMonitorInfoW, ReleaseDC, SelectObject, SetStretchBltMode, StretchBlt, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, HALFTONE, HDC, HMONITOR, MONITORINFOEXW, SRCCOPY,
 };
 use windows_sys::Win32::System::Threading::{
     GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
 };
-use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI, MDT_RAW_DPI};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
-use crate::{LocalInputEvent, NOBORDER_EVENT_TAG};
+use crate::{LocalInputEvent, Screenshot, NOBORDER_EVENT_TAG};
 
 struct HookState {
     swallow: Arc<AtomicBool>,
@@ -79,6 +81,7 @@ pub fn get_displays() -> Vec<DisplayInfo> {
             width: 1920.0,
             height: 1080.0,
             scale_factor: 1.0,
+            diagonal_mm: 0.0,
             is_primary: true,
         });
     }
@@ -108,6 +111,15 @@ unsafe extern "system" fn monitor_enum_proc(
         let x = r.left as f32;
         let y = r.top as f32;
 
+        // Raw DPI comes from the size the monitor itself reports.
+        let (mut raw_x, mut raw_y) = (0u32, 0u32);
+        let known = GetDpiForMonitor(hmon, MDT_RAW_DPI, &mut raw_x, &mut raw_y) == 0 && raw_x > 0 && raw_y > 0;
+        let diagonal_mm = if known {
+            (w / raw_x as f32).hypot(h / raw_y as f32) * 25.4
+        } else {
+            0.0
+        };
+
         let name_len = info
             .szDevice
             .iter()
@@ -124,6 +136,7 @@ unsafe extern "system" fn monitor_enum_proc(
             width: w,
             height: h,
             scale_factor: scale,
+            diagonal_mm,
             is_primary,
         });
     }
@@ -376,6 +389,71 @@ pub fn park_cursor() {
     );
 }
 
+pub fn cursor_position() -> Option<(f32, f32)> {
+    let mut point = POINT { x: 0, y: 0 };
+    (unsafe { GetCursorPos(&mut point) } != 0).then_some((point.x as f32, point.y as f32))
+}
+
+pub fn capture_display(index: usize, width: u32, height: u32) -> Result<Screenshot> {
+    let displays = get_displays();
+    let display = displays.get(index).ok_or_else(|| anyhow!("There is no display {}", index + 1))?;
+    let (w, h) = (width as i32, height as i32);
+    let mut pixels = vec![0u8; width as usize * height as usize * 4];
+    let captured = unsafe {
+        let screen = GetDC(std::ptr::null_mut());
+        let memory = CreateCompatibleDC(screen);
+        let bitmap = CreateCompatibleBitmap(screen, w, h);
+        let previous = SelectObject(memory, bitmap);
+        SetStretchBltMode(memory, HALFTONE);
+        let copied = StretchBlt(
+            memory,
+            0,
+            0,
+            w,
+            h,
+            screen,
+            display.x as i32,
+            display.y as i32,
+            display.width as i32,
+            display.height as i32,
+            SRCCOPY,
+        ) != 0;
+        SelectObject(memory, previous);
+
+        let mut info: BITMAPINFO = std::mem::zeroed();
+        info.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: w,
+            biHeight: -h, // top row first
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            ..std::mem::zeroed()
+        };
+        let rows = GetDIBits(
+            memory,
+            bitmap,
+            0,
+            height,
+            pixels.as_mut_ptr() as *mut _,
+            &mut info,
+            DIB_RGB_COLORS,
+        );
+        DeleteObject(bitmap);
+        DeleteDC(memory);
+        ReleaseDC(std::ptr::null_mut(), screen);
+        copied && rows == h
+    };
+    if !captured {
+        return Err(anyhow!("Windows did not allow a screenshot (is the screen locked?)"));
+    }
+    for pixel in pixels.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+        pixel[3] = 255;
+    }
+    Ok(Screenshot { width, height, rgba: pixels })
+}
+
 static DISPLAY_CHANGES: OnceLock<mpsc::UnboundedSender<()>> = OnceLock::new();
 const DISPLAY_WATCHER_CLASS: &str = "NoBorderDisplayWatcher";
 
@@ -532,6 +610,27 @@ pub fn inject_mouse_scroll(dx: f32, dy: f32, is_pixel: bool) {
             SendInput(1, &input, size_of::<INPUT>() as i32);
         }
     }
+}
+
+pub fn inject_text(text: &str) {
+    let inputs: Vec<INPUT> = text
+        .encode_utf16()
+        .flat_map(|unit| {
+            [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP].map(|flags| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: 0,
+                        wScan: unit,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: NOBORDER_EVENT_TAG,
+                    },
+                },
+            })
+        })
+        .collect();
+    unsafe { SendInput(inputs.len() as u32, inputs.as_ptr(), size_of::<INPUT>() as i32) };
 }
 
 pub fn inject_key(key: KeyCode, pressed: bool) {
@@ -764,6 +863,17 @@ mod tests {
         }
         let vk = keycode_to_vk(NumpadEnter).unwrap();
         assert_eq!(vk_to_keycode(vk as u32, true), NumpadEnter);
+    }
+
+    #[test]
+    fn displays_can_be_captured_at_any_size() {
+        let displays = get_displays();
+        for index in 0..displays.len() {
+            let shot = capture_display(index, 320, 180).unwrap();
+            assert_eq!(shot.rgba.len(), 320 * 180 * 4);
+            assert!(shot.rgba.chunks_exact(4).all(|p| p[3] == 255));
+        }
+        assert!(capture_display(displays.len(), 320, 180).is_err());
     }
 
     fn type_f24() {

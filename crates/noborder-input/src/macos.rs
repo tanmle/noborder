@@ -1,12 +1,13 @@
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use core_foundation::base::TCFType;
 use core_foundation::boolean::CFBoolean;
 use core_foundation::dictionary::CFDictionary;
-use core_foundation::runloop::CFRunLoop;
+use core_foundation::mach_port::CFMachPortRef;
+use core_foundation::runloop::{kCFRunLoopCommonModes, CFRunLoop};
 use core_foundation::string::CFString;
 use core_graphics::display::{CGDisplay, CGPoint};
 use core_graphics::event::{
@@ -17,13 +18,15 @@ use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
 use noborder_core::{DisplayInfo, KeyCode, Modifiers, MouseBtn};
 use parking_lot::Mutex;
 use tokio::sync::mpsc;
-use tracing::{error, info};
+use tracing::{error, info, warn};
 
-use crate::{LocalInputEvent, NOBORDER_EVENT_TAG};
+use crate::{LocalInputEvent, Screenshot, NOBORDER_EVENT_TAG};
 
 static LAST_INJECTED_POS: Mutex<(f64, f64)> = Mutex::new((0.0, 0.0));
 static TAP_RUN_LOOP: Mutex<Option<CFRunLoop>> = Mutex::new(None);
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// The running event tap, so its own callback can switch it back on.
+static TAP_PORT: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
 
 pub fn stop_capture() {
     STOP_REQUESTED.store(true, Ordering::SeqCst);
@@ -43,6 +46,9 @@ extern "C" {
     fn CGPreflightPostEventAccess() -> bool;
     fn CGRequestPostEventAccess() -> bool;
     fn CGRequestListenEventAccess() -> bool;
+    fn CGPreflightScreenCaptureAccess() -> bool;
+    fn CGRequestScreenCaptureAccess() -> bool;
+    fn CGEventTapEnable(tap: CFMachPortRef, enable: bool);
 }
 
 pub fn has_input_permissions() -> bool {
@@ -115,10 +121,93 @@ pub fn get_displays() -> Vec<DisplayInfo> {
                 width: bounds.size.width as f32,
                 height: bounds.size.height as f32,
                 scale_factor: scale,
+                diagonal_mm: {
+                    let size = disp.screen_size();
+                    size.width.hypot(size.height) as f32
+                },
                 is_primary: id == main_id,
             }
         })
         .collect()
+}
+
+/// Detaches the cursor from the mouse. Dropping mouse events in the tap is not
+/// enough: the window server has already moved the cursor by then. Motion is
+/// still reported to the tap while detached.
+pub fn park_cursor() {
+    let bounds = CGDisplay::main().bounds();
+    let corner = CGPoint::new(
+        bounds.origin.x + bounds.size.width - 1.0,
+        bounds.origin.y + bounds.size.height - 1.0,
+    );
+    let _ = CGDisplay::warp_mouse_cursor_position(corner);
+    let _ = CGDisplay::associate_mouse_and_mouse_cursor_position(false);
+}
+
+pub fn unpark_cursor() {
+    let _ = CGDisplay::associate_mouse_and_mouse_cursor_position(true);
+}
+
+pub fn cursor_position() -> Option<(f32, f32)> {
+    let src = CGEventSource::new(CGEventSourceStateID::CombinedSessionState).ok()?;
+    let at = CGEvent::new(src).ok()?.location();
+    Some((at.x as f32, at.y as f32))
+}
+
+/// Uses the system's own tools, which keep working as Apple retires the
+/// screen capture functions one macOS version after another.
+pub fn capture_display(index: usize, width: u32, height: u32) -> Result<Screenshot> {
+    if !unsafe { CGPreflightScreenCaptureAccess() } {
+        unsafe { CGRequestScreenCaptureAccess() };
+        bail!(
+            "This Mac has not allowed NoBorder to see its screen. Turn it on in System Settings, \
+             Privacy & Security, Screen Recording, then restart NoBorder there"
+        );
+    }
+    let displays = get_displays();
+    if index >= displays.len() {
+        bail!("There is no display {}", index + 1);
+    }
+    let file = ScratchFile::new("bmp");
+    // `screencapture` numbers displays from 1 in the same order, main one first.
+    run_tool("/usr/sbin/screencapture", &["-x", "-t", "bmp", "-D", &(index + 1).to_string()], &file)?;
+    run_tool("/usr/bin/sips", &["-s", "format", "bmp", "-z", &height.to_string(), &width.to_string()], &file)?;
+    let bmp = std::fs::read(&file.0).context("The screenshot could not be read")?;
+    let shot = crate::bmp::decode(&bmp)?;
+    if (shot.width, shot.height) != (width, height) {
+        bail!("The screenshot came out as {}x{}", shot.width, shot.height);
+    }
+    Ok(shot)
+}
+
+struct ScratchFile(std::path::PathBuf);
+
+impl ScratchFile {
+    fn new(extension: &str) -> Self {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let name = format!("noborder-shot-{}-{n}.{extension}", std::process::id());
+        // The per-user temporary folder: other accounts cannot read it.
+        Self(std::env::temp_dir().join(name))
+    }
+}
+
+impl Drop for ScratchFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn run_tool(tool: &str, args: &[&str], file: &ScratchFile) -> Result<()> {
+    let output = std::process::Command::new(tool)
+        .args(args)
+        .arg(&file.0)
+        .output()
+        .with_context(|| format!("{tool} did not start"))?;
+    if !output.status.success() {
+        bail!("{tool} failed: {}", String::from_utf8_lossy(&output.stderr).trim());
+    }
+    Ok(())
 }
 
 static DISPLAY_CHANGES: std::sync::OnceLock<mpsc::UnboundedSender<()>> = std::sync::OnceLock::new();
@@ -182,12 +271,22 @@ pub fn start_capture(
                 CGEventType::FlagsChanged,
             ];
 
-            let res = CGEventTap::with_enabled(
+            let tap = CGEventTap::new(
                 CGEventTapLocation::Session,
                 CGEventTapPlacement::HeadInsertEventTap,
                 CGEventTapOptions::Default,
                 events_of_interest,
                 move |_proxy, etype, event| {
+                    // macOS switches off a tap that answered too slowly once, and
+                    // sends nothing more until it is switched on again.
+                    if matches!(etype, CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput) {
+                        let port = TAP_PORT.load(Ordering::SeqCst);
+                        if !port.is_null() && !STOP_REQUESTED.load(Ordering::SeqCst) {
+                            warn!("macOS paused the input tap; resuming it");
+                            unsafe { CGEventTapEnable(port as CFMachPortRef, true) };
+                        }
+                        return CallbackResult::Keep;
+                    }
                     if STOP_REQUESTED.load(Ordering::Relaxed) {
                         return CallbackResult::Keep;
                     }
@@ -225,8 +324,9 @@ pub fn start_capture(
                             });
                         }
                         CGEventType::OtherMouseDown | CGEventType::OtherMouseUp => {
+                            let number = event.get_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER);
                             let _ = tx.send(LocalInputEvent::MouseButton {
-                                button: MouseBtn::Middle,
+                                button: button_from_number(number),
                                 pressed: matches!(etype, CGEventType::OtherMouseDown),
                             });
                         }
@@ -253,6 +353,13 @@ pub fn start_capture(
                             let flags = event.get_flags();
                             let mods = flags_to_modifiers(flags);
                             let key = mac_keycode_to_keycode(code);
+                            if key == KeyCode::CapsLock {
+                                // Reported once per toggle, not as a press and a release.
+                                for pressed in [true, false] {
+                                    let _ = tx.send(LocalInputEvent::Key { key, pressed, modifiers: mods });
+                                }
+                                return if swallow { CallbackResult::Drop } else { CallbackResult::Keep };
+                            }
                             let pressed = match key {
                                 KeyCode::ShiftLeft | KeyCode::ShiftRight => mods.shift,
                                 KeyCode::ControlLeft | KeyCode::ControlRight => mods.ctrl,
@@ -275,19 +382,28 @@ pub fn start_capture(
                         CallbackResult::Keep
                     }
                 },
-                || {
-                    *TAP_RUN_LOOP.lock() = Some(CFRunLoop::get_current());
-                    info!("macOS CGEventTap active");
-                    if !STOP_REQUESTED.load(Ordering::SeqCst) {
-                        CFRunLoop::run_current();
-                    }
-                    *TAP_RUN_LOOP.lock() = None;
-                },
             );
-
-            if res.is_err() {
+            let Ok(tap) = tap else {
                 error!("Failed to create macOS CGEventTap — grant Accessibility & Input Monitoring permissions");
+                return;
+            };
+            let Ok(source) = tap.mach_port().create_runloop_source(0) else {
+                error!("Failed to attach the macOS CGEventTap");
+                return;
+            };
+            let run_loop = CFRunLoop::get_current();
+            run_loop.add_source(&source, unsafe { kCFRunLoopCommonModes });
+            let port = tap.mach_port().as_concrete_TypeRef() as *mut std::ffi::c_void;
+            TAP_PORT.store(port, Ordering::SeqCst);
+            tap.enable();
+            *TAP_RUN_LOOP.lock() = Some(run_loop);
+            info!("macOS CGEventTap active");
+            if !STOP_REQUESTED.load(Ordering::SeqCst) {
+                CFRunLoop::run_current();
             }
+            *TAP_RUN_LOOP.lock() = None;
+            // Unless a newer tap has taken over already.
+            let _ = TAP_PORT.compare_exchange(port, std::ptr::null_mut(), Ordering::SeqCst, Ordering::SeqCst);
         })
         .map_err(|e| anyhow!("Failed to spawn macOS tap thread: {}", e))?;
 
@@ -308,6 +424,9 @@ pub fn inject_mouse_move_abs(x: f32, y: f32, dragging: Option<MouseBtn>) {
         Some(_) => (CGEventType::OtherMouseDragged, core_graphics::event::CGMouseButton::Center),
     };
     if let Ok(ev) = CGEvent::new_mouse_event(src, etype, pt, cg_btn) {
+        if let Some(button) = dragging {
+            ev.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, button_number(button));
+        }
         ev.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, NOBORDER_EVENT_TAG as i64);
         ev.post(CGEventTapLocation::HID);
     }
@@ -329,8 +448,41 @@ pub fn inject_mouse_button(button: MouseBtn, pressed: bool, click_count: i64) {
     };
     if let Ok(ev) = CGEvent::new_mouse_event(src, etype, cur, cg_btn) {
         ev.set_integer_value_field(EventField::MOUSE_EVENT_CLICK_STATE, click_count);
+        ev.set_integer_value_field(EventField::MOUSE_EVENT_BUTTON_NUMBER, button_number(button));
         ev.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, NOBORDER_EVENT_TAG as i64);
         ev.post(CGEventTapLocation::HID);
+    }
+}
+
+fn button_number(button: MouseBtn) -> i64 {
+    match button {
+        MouseBtn::Left => 0,
+        MouseBtn::Right => 1,
+        MouseBtn::Middle => 2,
+        MouseBtn::Back => 3,
+        MouseBtn::Forward => 4,
+    }
+}
+
+fn button_from_number(number: i64) -> MouseBtn {
+    match number {
+        3 => MouseBtn::Back,
+        4 => MouseBtn::Forward,
+        _ => MouseBtn::Middle,
+    }
+}
+
+pub fn inject_text(text: &str) {
+    for pressed in [true, false] {
+        let Ok(src) = CGEventSource::new(CGEventSourceStateID::CombinedSessionState) else {
+            return;
+        };
+        if let Ok(ev) = CGEvent::new_keyboard_event(src, 0, pressed) {
+            ev.set_flags(CGEventFlags::CGEventFlagNull);
+            ev.set_string(text);
+            ev.set_integer_value_field(EventField::EVENT_SOURCE_USER_DATA, NOBORDER_EVENT_TAG as i64);
+            ev.post(CGEventTapLocation::HID);
+        }
     }
 }
 
@@ -462,6 +614,16 @@ fn mac_keycode_to_keycode(code: u16) -> KeyCode {
         42 => KeyCode::Backslash, 41 => KeyCode::Semicolon,
         39 => KeyCode::Quote, 50 => KeyCode::Backquote,
         43 => KeyCode::Comma, 47 => KeyCode::Period, 44 => KeyCode::Slash,
+        82 => KeyCode::Numpad0, 83 => KeyCode::Numpad1, 84 => KeyCode::Numpad2,
+        85 => KeyCode::Numpad3, 86 => KeyCode::Numpad4, 87 => KeyCode::Numpad5,
+        88 => KeyCode::Numpad6, 89 => KeyCode::Numpad7, 91 => KeyCode::Numpad8,
+        92 => KeyCode::Numpad9,
+        65 => KeyCode::NumpadDecimal, 67 => KeyCode::NumpadMultiply,
+        69 => KeyCode::NumpadAdd, 75 => KeyCode::NumpadDivide,
+        76 => KeyCode::NumpadEnter, 78 => KeyCode::NumpadSubtract,
+        105 => KeyCode::PrintScreen, 107 => KeyCode::ScrollLock, 113 => KeyCode::Pause,
+        // "Help" on older Mac keyboards sits where PCs have Insert.
+        114 => KeyCode::Insert,
         other => KeyCode::Unknown(other as u32),
     }
 }
@@ -506,6 +668,31 @@ fn keycode_to_mac(key: KeyCode) -> Option<u16> {
         KeyCode::NumpadEnter => 76, KeyCode::NumpadSubtract => 78,
         // Macs treat these PC keys as F13, F14 and F15.
         KeyCode::PrintScreen => 105, KeyCode::ScrollLock => 107, KeyCode::Pause => 113,
+        KeyCode::Insert => 114,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_key_a_mac_sends_is_the_key_it_types() {
+        let known: Vec<_> = (0..128u16)
+            .map(|code| (code, mac_keycode_to_keycode(code)))
+            .filter(|(_, key)| !matches!(key, KeyCode::Unknown(_)))
+            .collect();
+        assert!(known.len() > 100, "{}", known.len());
+        for (code, key) in known {
+            assert_eq!(keycode_to_mac(key), Some(code), "{key:?}");
+        }
+    }
+
+    #[test]
+    fn side_buttons_are_not_middle_clicks() {
+        for button in [MouseBtn::Middle, MouseBtn::Back, MouseBtn::Forward] {
+            assert_eq!(button_from_number(button_number(button)), button);
+        }
+    }
 }

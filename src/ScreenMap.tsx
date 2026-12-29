@@ -19,20 +19,16 @@ interface Drag {
 }
 
 function nodeBounds(n: PeerLayoutNode) {
-  if (!n.displays.length) {
-    return { minX: n.offset_x, minY: n.offset_y, maxX: n.offset_x + 1920, maxY: n.offset_y + 1080 };
-  }
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  for (const d of n.displays) {
-    minX = Math.min(minX, n.offset_x + d.x);
-    minY = Math.min(minY, n.offset_y + d.y);
-    maxX = Math.max(maxX, n.offset_x + d.x + d.width);
-    maxY = Math.max(maxY, n.offset_y + d.y + d.height);
-  }
+  const [minX, minY, maxX, maxY] = n.bounds;
   return { minX, minY, maxX, maxY };
+}
+
+function describeDisplays(n: PeerLayoutNode) {
+  if (n.displays.length !== 1) return `${n.displays.length} displays`;
+  const [d] = n.displays;
+  const inches = d.diagonal_mm / 25.4;
+  const size = `${Math.round(d.width)}×${Math.round(d.height)}`;
+  return inches >= 5 && inches <= 120 ? `${size} · ${Math.round(inches)}″` : size;
 }
 
 function fitView(nodes: PeerLayoutNode[], width: number, height: number): View {
@@ -160,9 +156,7 @@ export function ScreenMap({
               </div>
               <div className="screen-row screen-meta">
                 <span>
-                  {node.displays.length > 1
-                    ? `${node.displays.length} displays`
-                    : `${Math.round(b.maxX - b.minX)}×${Math.round(b.maxY - b.minY)}`}
+                  {describeDisplays(node)}
                 </span>
                 {showHotkey && <span>F{hotkey}</span>}
               </div>

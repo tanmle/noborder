@@ -11,34 +11,60 @@ pub struct PeerLayoutNode {
     pub peer_id: PeerId,
     pub name: String,
     pub os: OsKind,
-    /// Offset of this peer's virtual desktop origin in the shared NoBorder canvas.
+    /// Where this peer's OS origin is on the shared canvas. The canvas has
+    /// physical size (96 units per inch), so a 4K and a Retina screen line up
+    /// the way they do on the desk.
     pub offset_x: f32,
     pub offset_y: f32,
     pub displays: Vec<DisplayInfo>,
 }
 
 impl PeerLayoutNode {
+    /// Canvas units per OS pixel. One value for the whole machine, taken from
+    /// its primary display, so its monitors keep touching each other.
+    pub fn scale(&self) -> f32 {
+        self.displays
+            .iter()
+            .find(|d| d.is_primary)
+            .or(self.displays.first())
+            .map_or(1.0, DisplayInfo::unit_scale)
+    }
+
+    /// Bounding box `(min_x, min_y, max_x, max_y)` in OS coordinates.
+    fn local_bounds(&self) -> (f32, f32, f32, f32) {
+        if self.displays.is_empty() {
+            return (0.0, 0.0, 1920.0, 1080.0);
+        }
+        self.displays.iter().fold(
+            (f32::MAX, f32::MAX, f32::MIN, f32::MIN),
+            |(min_x, min_y, max_x, max_y), d| {
+                (
+                    min_x.min(d.x),
+                    min_y.min(d.y),
+                    max_x.max(d.x + d.width),
+                    max_y.max(d.y + d.height),
+                )
+            },
+        )
+    }
+
     /// Bounding box `(min_x, min_y, max_x, max_y)` in the shared canvas.
     pub fn bounds(&self) -> (f32, f32, f32, f32) {
-        if self.displays.is_empty() {
-            return (
-                self.offset_x,
-                self.offset_y,
-                self.offset_x + 1920.0,
-                self.offset_y + 1080.0,
-            );
-        }
-        let mut min_x = f32::MAX;
-        let mut min_y = f32::MAX;
-        let mut max_x = f32::MIN;
-        let mut max_y = f32::MIN;
-        for d in &self.displays {
-            min_x = min_x.min(self.offset_x + d.x);
-            min_y = min_y.min(self.offset_y + d.y);
-            max_x = max_x.max(self.offset_x + d.x + d.width);
-            max_y = max_y.max(self.offset_y + d.y + d.height);
-        }
-        (min_x, min_y, max_x, max_y)
+        let (min_x, min_y, max_x, max_y) = self.local_bounds();
+        let (left, top) = self.to_canvas(min_x, min_y);
+        let (right, bottom) = self.to_canvas(max_x, max_y);
+        (left, top, right, bottom)
+    }
+
+    fn to_canvas(&self, x: f32, y: f32) -> (f32, f32) {
+        let scale = self.scale();
+        (self.offset_x + x * scale, self.offset_y + y * scale)
+    }
+
+    /// Keeps a position (OS coordinates) on this machine's desktop.
+    pub fn clamp(&self, x: f32, y: f32) -> (f32, f32) {
+        let (min_x, min_y, max_x, max_y) = self.local_bounds();
+        (x.clamp(min_x, max_x - 1.0), y.clamp(min_y, max_y - 1.0))
     }
 
     /// Centre of the primary display, in local (OS) coordinates.
@@ -175,6 +201,14 @@ impl VirtualLayout {
         let mut nodes: Vec<_> = self.nodes.iter().map(|n| (n.bounds(), n.peer_id)).collect();
         nodes.sort_by(|(a, _), (b, _)| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
         nodes.into_iter().map(|(_, id)| id).collect()
+    }
+
+    /// Turns motion measured on `from` into the same physical distance on `to`.
+    pub fn motion_scale(&self, from: PeerId, to: PeerId) -> f32 {
+        match (self.node(from), self.node(to)) {
+            (Some(from), Some(to)) => (from.scale() / to.scale()).clamp(0.25, 4.0),
+            _ => 1.0,
+        }
     }
 
     pub fn remove_node(&mut self, peer_id: PeerId) {
@@ -317,17 +351,11 @@ impl VirtualLayout {
         let current = self.node(current_peer)?;
         let (min_x, min_y, max_x, max_y) = current.bounds();
         let (d_idx, (lx0, ly0, lx1, ly1)) = current.display_at(local_x, local_y);
-        let (d_min_x, d_min_y, d_max_x, d_max_y) = (
-            current.offset_x + lx0,
-            current.offset_y + ly0,
-            current.offset_x + lx1,
-            current.offset_y + ly1,
-        );
-
-        let cx = current.offset_x + local_x;
-        let cy = current.offset_y + local_y;
-        let nx = cx + dx;
-        let ny = cy + dy;
+        let (d_min_x, d_min_y) = current.to_canvas(lx0, ly0);
+        let (d_max_x, d_max_y) = current.to_canvas(lx1, ly1);
+        let (cx, cy) = current.to_canvas(local_x, local_y);
+        let nx = local_x + dx;
+        let ny = local_y + dy;
 
         let toward = |d: f32, positive: bool| {
             if strict {
@@ -343,22 +371,22 @@ impl VirtualLayout {
             }
         };
 
-        let edge = if nx <= d_min_x
+        let edge = if nx <= lx0
             && toward(dx, false)
             && !current.has_adjacent_display(d_idx, ScreenEdge::Left, local_x, local_y)
         {
             ScreenEdge::Left
-        } else if nx >= d_max_x - 1.0
+        } else if nx >= lx1 - 1.0
             && toward(dx, true)
             && !current.has_adjacent_display(d_idx, ScreenEdge::Right, local_x, local_y)
         {
             ScreenEdge::Right
-        } else if ny <= d_min_y
+        } else if ny <= ly0
             && toward(dy, false)
             && !current.has_adjacent_display(d_idx, ScreenEdge::Top, local_x, local_y)
         {
             ScreenEdge::Top
-        } else if ny >= d_max_y - 1.0
+        } else if ny >= ly1 - 1.0
             && toward(dy, true)
             && !current.has_adjacent_display(d_idx, ScreenEdge::Bottom, local_x, local_y)
         {
@@ -370,10 +398,10 @@ impl VirtualLayout {
         if deadzone_px > 0.0 {
             let in_deadzone = match edge {
                 ScreenEdge::Left | ScreenEdge::Right => {
-                    cy < d_min_y + deadzone_px || cy > d_max_y - deadzone_px
+                    local_y < ly0 + deadzone_px || local_y > ly1 - deadzone_px
                 }
                 ScreenEdge::Top | ScreenEdge::Bottom => {
-                    cx < d_min_x + deadzone_px || cx > d_max_x - deadzone_px
+                    local_x < lx0 + deadzone_px || local_x > lx1 - deadzone_px
                 }
             };
             if in_deadzone {
@@ -448,18 +476,17 @@ impl VirtualLayout {
         pos_norm: f32,
     ) -> Option<(f32, f32)> {
         let target = self.node(target_peer)?;
-        let (min_x, min_y, max_x, max_y) = target.bounds();
+        let (min_x, min_y, max_x, max_y) = target.local_bounds();
         let norm = pos_norm.clamp(0.0, 1.0);
         let along_y = (min_y + norm * (max_y - min_y)).clamp(min_y, max_y - 1.0);
         let along_x = (min_x + norm * (max_x - min_x)).clamp(min_x, max_x - 1.0);
 
-        let (canvas_x, canvas_y) = match entry_edge {
+        let (mut lx, mut ly) = match entry_edge {
             ScreenEdge::Left => (min_x + LANDING_INSET, along_y),
             ScreenEdge::Right => (max_x - 1.0 - LANDING_INSET, along_y),
             ScreenEdge::Top => (along_x, min_y + LANDING_INSET),
             ScreenEdge::Bottom => (along_x, max_y - 1.0 - LANDING_INSET),
         };
-        let (mut lx, mut ly) = (canvas_x - target.offset_x, canvas_y - target.offset_y);
         if target.displays.len() > 1 {
             let (_, (dx0, dy0, dx1, dy1)) = target.display_at(lx, ly);
             match entry_edge {
@@ -478,6 +505,7 @@ impl VirtualLayout {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::protocol::{screenshot_size, screenshot_to_os};
 
     pub fn make_node(name: &str, w: f32, h: f32, ox: f32, oy: f32) -> PeerLayoutNode {
         PeerLayoutNode {
@@ -494,9 +522,63 @@ pub(crate) mod tests {
                 width: w,
                 height: h,
                 scale_factor: 1.0,
+                diagonal_mm: 0.0,
                 is_primary: true,
             }],
         }
+    }
+
+    fn with_diagonal(mut node: PeerLayoutNode, inches: f32) -> PeerLayoutNode {
+        node.displays[0].diagonal_mm = inches * 25.4;
+        node
+    }
+
+    #[test]
+    fn crossing_keeps_the_physical_height_between_a_4k_monitor_and_a_macbook() {
+        let mut layout = VirtualLayout::new();
+        let pc = with_diagonal(make_node("PC", 3840.0, 2160.0, 0.0, 0.0), 27.0);
+        let mac = with_diagonal(make_node("Mac", 1512.0, 982.0, 0.0, 0.0), 14.2);
+        let (pc_id, mac_id) = (pc.peer_id, mac.peer_id);
+        layout.upsert_node(pc);
+        layout.upsert_node(mac);
+
+        // Tops aligned: 100 mm down on one screen is 100 mm down on the other.
+        let px_per_mm = |w: f32, h: f32, inches: f32| w.hypot(h) / (inches * 25.4);
+        let y = 100.0 * px_per_mm(3840.0, 2160.0, 27.0);
+        let t = layout.check_edge_crossing(pc_id, 3839.0, y, 5.0, 0.0).unwrap();
+        assert_eq!(t.target_peer, mac_id);
+        let (_, landed) = layout.landing_coords(mac_id, t.entry_edge, t.pos_norm).unwrap();
+        assert!((landed - 100.0 * px_per_mm(1512.0, 982.0, 14.2)).abs() < 1.0, "{landed}");
+
+        // ...and back again to where it came from.
+        let t = layout.check_edge_crossing_ex(mac_id, 0.0, landed, -5.0, 0.0, 0.0, true).unwrap();
+        let (_, back) = layout.landing_coords(pc_id, t.entry_edge, t.pos_norm).unwrap();
+        assert!((back - y).abs() < 1.0, "{back} vs {y}");
+
+        let faster = layout.motion_scale(mac_id, pc_id) * layout.motion_scale(pc_id, mac_id);
+        assert!((faster - 1.0).abs() < 0.001);
+        assert!(layout.motion_scale(mac_id, pc_id) > 1.2);
+    }
+
+    #[test]
+    fn nonsense_monitor_sizes_fall_back_to_the_ui_scale() {
+        let mut display = make_node("TV", 3840.0, 2160.0, 0.0, 0.0).displays.remove(0);
+        display.scale_factor = 2.0;
+        for diagonal_mm in [0.0, 18.0, 90_000.0, f32::NAN] {
+            display.diagonal_mm = diagonal_mm;
+            assert_eq!(display.unit_scale(), 0.5);
+        }
+    }
+
+    #[test]
+    fn screenshot_positions_map_back_to_the_screen() {
+        let mut display = make_node("PC", 3840.0, 2160.0, 0.0, 0.0).displays.remove(0);
+        display.x = -3840.0;
+        assert_eq!(screenshot_size(&display), (1568, 882));
+        assert_eq!(screenshot_to_os(&display, 784.0, 441.0), Some((-1920.0, 1080.0)));
+        assert_eq!(screenshot_to_os(&display, 1568.0, 882.0), Some((-1.0, 2159.0)));
+        assert_eq!(screenshot_to_os(&display, 1569.0, 0.0), None);
+        assert_eq!(screenshot_to_os(&display, f32::NAN, 0.0), None);
     }
 
     #[test]
@@ -658,6 +740,7 @@ pub(crate) mod tests {
                     width: 1920.0,
                     height: 1080.0,
                     scale_factor: 1.0,
+                    diagonal_mm: 0.0,
                     is_primary: true,
                 },
                 DisplayInfo {
@@ -668,6 +751,7 @@ pub(crate) mod tests {
                     width: 2560.0,
                     height: 1440.0,
                     scale_factor: 1.0,
+                    diagonal_mm: 0.0,
                     is_primary: false,
                 },
             ],

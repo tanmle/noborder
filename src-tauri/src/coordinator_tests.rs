@@ -3,9 +3,10 @@
 
 use std::future::Future;
 
-use noborder_core::{DisplayInfo, Modifiers};
+use noborder_core::{AgentAction, AgentPoint, DisplayInfo, Modifiers};
 
 use super::*;
+use crate::platform::Picture;
 
 #[derive(Debug, Clone, PartialEq)]
 enum Injected {
@@ -13,6 +14,7 @@ enum Injected {
     Button(MouseBtn, bool),
     Scroll,
     Key(KeyCode, bool),
+    Text(String),
     ReleaseModifiers,
     ReleaseButtons,
     Park,
@@ -31,6 +33,8 @@ struct FakeOs {
     captures_started: AtomicU32,
     injected: Mutex<Vec<Injected>>,
     clipboard: Mutex<(u64, Option<ClipboardContent>)>,
+    /// How many more times reading the clipboard fails.
+    clipboard_busy: AtomicU32,
     locked: AtomicBool,
 }
 
@@ -43,6 +47,7 @@ fn display(id: u32, x: f32, is_primary: bool) -> DisplayInfo {
         width: 1920.0,
         height: 1080.0,
         scale_factor: 1.0,
+        diagonal_mm: 0.0,
         is_primary,
     }
 }
@@ -75,6 +80,20 @@ impl Platform for FakeOs {
     fn park_cursor(&self) {
         self.injected.lock().push(Injected::Park);
     }
+    fn unpark_cursor(&self) {}
+    fn cursor_position(&self) -> Option<(f32, f32)> {
+        self.injected.lock().iter().rev().find_map(|i| match i {
+            Injected::Move(x, y) => Some((*x, *y)),
+            _ => None,
+        })
+    }
+    fn type_text(&self, text: &str) {
+        self.injected.lock().push(Injected::Text(text.into()));
+    }
+    fn screenshot(&self, display: usize) -> Result<Picture> {
+        let (width, height) = noborder_core::screenshot_size(&self.displays()[display]);
+        Ok(Picture { png: b"a picture".to_vec(), width, height })
+    }
     fn move_cursor(&self, x: f32, y: f32) {
         self.injected.lock().push(Injected::Move(x, y));
     }
@@ -97,6 +116,10 @@ impl Platform for FakeOs {
         self.clipboard.lock().0
     }
     fn read_clipboard(&self) -> Option<ClipboardContent> {
+        let busy = &self.clipboard_busy;
+        if busy.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)).is_ok() {
+            return None;
+        }
         self.clipboard.lock().1.clone()
     }
     fn write_clipboard(&self, content: ClipboardContent) -> Result<()> {
@@ -155,6 +178,7 @@ impl Machine {
             clipboard_dir: dir.join("clipboard"),
             port: 0,
             discovery: false,
+            agent_port: 0,
             platform: os.clone(),
             on_ui_event: Box::new(move |event| {
                 if let UiEvent::FileProgress(progress) = event {
@@ -411,6 +435,223 @@ fn copied_files_can_be_pasted_on_the_other_machine() {
 }
 
 #[test]
+fn formatting_and_whole_folders_come_along() {
+    run(async {
+        let (a, b) = (Machine::start().await, Machine::start().await);
+        pair(&a, &b).await;
+        let styled = ClipboardContent::Text(RichText {
+            text: "bold".into(),
+            html: Some("<b>bold</b>".into()),
+            rtf: Some(b"{\\rtf1 \\b bold}".to_vec()),
+        });
+        a.os.copy(styled.clone());
+        cross_to(&a, &b).await;
+        eventually("the formatting to reach B", || b.os.clipboard() == Some(styled.clone())).await;
+        come_home(&a).await;
+
+        let folder = a.dir.join("project");
+        std::fs::create_dir_all(folder.join("docs")).unwrap();
+        std::fs::write(folder.join("docs").join("plan.md"), b"plan").unwrap();
+        a.os.copy(ClipboardContent::Files(vec![folder]));
+        cross_to(&a, &b).await;
+        eventually("the folder to reach B", || matches!(b.os.clipboard(), Some(ClipboardContent::Files(_)))).await;
+        let Some(ClipboardContent::Files(received)) = b.os.clipboard() else { unreachable!() };
+        assert_eq!(received[0].file_name().unwrap(), "project");
+        assert_eq!(std::fs::read(received[0].join("docs").join("plan.md")).unwrap(), b"plan");
+    });
+}
+
+#[test]
+fn a_clipboard_that_could_not_be_sent_is_tried_again() {
+    run(async {
+        let (a, b) = (Machine::start().await, Machine::start().await);
+        pair(&a, &b).await;
+        // Busy for longer than one crossing keeps trying.
+        a.os.clipboard_busy.store(CLIPBOARD_ATTEMPTS + 1, Ordering::Relaxed);
+        a.os.copy(ClipboardContent::Text("stubborn".into()));
+        cross_to(&a, &b).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(b.os.clipboard(), None);
+        come_home(&a).await;
+        cross_to(&a, &b).await;
+        eventually("the clipboard to arrive after all", || {
+            b.os.clipboard() == Some(ClipboardContent::Text("stubborn".into()))
+        })
+        .await;
+    });
+}
+
+#[test]
+fn both_machines_say_so_when_copied_files_are_too_large() {
+    run(async {
+        let (a, b) = (Machine::start().await, Machine::start().await);
+        pair(&a, &b).await;
+        let huge = a.file("disk.iso", b"");
+        std::fs::File::options().write(true).open(&huge).unwrap().set_len(600 * 1024 * 1024).unwrap();
+        a.os.copy(ClipboardContent::Files(vec![huge]));
+        cross_to(&a, &b).await;
+        let notice = |m: &Machine| m.coord.snapshot().notice.unwrap_or_default();
+        eventually("both to be told", || notice(&a).contains("500 MB") && notice(&b).contains("500 MB")).await;
+        assert_eq!(b.os.clipboard(), None);
+        b.coord.dismiss_notice();
+        assert_eq!(b.coord.snapshot().notice, None);
+    });
+}
+
+#[test]
+fn a_layout_saved_in_pixels_keeps_its_side_on_the_physical_map() {
+    run(async {
+        let (a, b) = (Machine::start().await, Machine::start().await);
+        // Both are 27 inch 4K screens now measured in physical units.
+        for m in [&a, &b] {
+            m.os.displays.lock()[0] =
+                DisplayInfo { width: 3840.0, height: 2160.0, diagonal_mm: 685.8, ..display(1, 0.0, true) };
+            m.os.display_watch.lock().as_ref().unwrap().send(()).unwrap();
+        }
+        eventually("the new size to be known", || {
+            a.coord.layout.read().nodes[0].scale() < 0.6 && b.coord.layout.read().nodes[0].scale() < 0.6
+        })
+        .await;
+        a.coord.pixel_offsets.lock().insert(b.id().0, (-3840.0, 0.0));
+        b.coord.pixel_offsets.lock().insert(a.id().0, (3840.0, 0.0));
+        a.coord.pair_with_peer(b.addr(), Some(b.coord.pin())).await.unwrap();
+        eventually("the machines to connect", || b.coord.snapshot().peers.len() == 1).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        a.mouse(0.0, 1000.0, -4.0, 0.0);
+        eventually("A to reach B through its left edge", || a.controls(&b)).await;
+        eventually("the pointer to land at the same height", || {
+            b.os.injected().iter().any(|i| matches!(i, Injected::Move(x, y) if *x > 3800.0 && (y - 1000.0).abs() < 1.0))
+        })
+        .await;
+        assert!(a.coord.pixel_offsets.lock().is_empty());
+    });
+}
+
+/// Talks to a machine's MCP server the way an agent does.
+struct Agent {
+    http: reqwest::Client,
+    url: String,
+    token: String,
+}
+
+impl Agent {
+    async fn on(machine: &Machine) -> Self {
+        let mut settings = machine.coord.snapshot().settings;
+        settings.agent_server = true;
+        machine.coord.update_settings(settings);
+        machine.coord.apply_agent_server().await;
+        let agent = machine.coord.snapshot().agent;
+        Self { http: reqwest::Client::new(), url: agent.url.unwrap(), token: agent.token }
+    }
+
+    async fn rpc(&self, method: &str, params: serde_json::Value) -> serde_json::Value {
+        let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
+        let reply = self.http.post(&self.url).bearer_auth(&self.token).json(&body).send().await.unwrap();
+        assert_eq!(reply.status(), 200);
+        reply.json().await.unwrap()
+    }
+
+    /// The tool's answer, and whether it is an error.
+    async fn call(&self, tool: &str, arguments: serde_json::Value) -> (serde_json::Value, bool) {
+        let reply = self.rpc("tools/call", serde_json::json!({ "name": tool, "arguments": arguments })).await;
+        let failed = reply["result"]["isError"] == true;
+        (reply["result"]["content"].clone(), failed)
+    }
+}
+
+#[test]
+fn an_agent_uses_another_machine_only_once_that_machine_allows_it() {
+    use serde_json::json;
+    run(async {
+        let (a, b) = (Machine::start().await, Machine::start().await);
+        pair(&a, &b).await;
+        b.os.displays.lock()[0].width = 3840.0;
+        b.os.displays.lock()[0].height = 2160.0;
+        let agent = Agent::on(&a).await;
+        let hello = agent.rpc("initialize", json!({ "protocolVersion": "2025-06-18" })).await;
+        assert_eq!(hello["result"]["protocolVersion"], "2025-06-18");
+        assert!(agent.rpc("tools/list", json!({})).await["result"]["tools"].as_array().unwrap().len() > 8);
+        let wrong = agent.http.post(&agent.url).bearer_auth("guess").body("{}").send().await.unwrap();
+        assert_eq!(wrong.status(), 401);
+
+        let machine = b.id().0.to_string();
+        let click = json!({ "machine": machine, "x": 784, "y": 441, "count": 2 });
+        let (_, failed) = agent.call("click", click.clone()).await;
+        assert!(failed, "nobody allowed this yet");
+        // Not even when the asking side forgets to check.
+        let sneaky = AgentAction::MovePointer { to: AgentPoint { display: 0, x: 1.0, y: 1.0 } };
+        a.coord.agent_ready.write().insert(b.id());
+        assert!(a.coord.ask_as_agent(b.id(), sneaky).await.unwrap_err().contains("may not use"));
+        assert!(b.os.injected().iter().all(|i| !matches!(i, Injected::Move(..) | Injected::Button(..))));
+
+        b.coord.set_agent_allowed(a.id(), true);
+        eventually("A to hear about it", || a.coord.snapshot().agent.ready == [machine.clone()]).await;
+        let (_, failed) = agent.call("click", click.clone()).await;
+        assert!(!failed);
+        let clicks = b.os.injected().iter().filter(|i| **i == Injected::Button(MouseBtn::Left, true)).count();
+        assert_eq!(clicks, 2);
+        assert!(b.os.got(Injected::Move(1920.0, 1080.0)), "screenshot positions are scaled back up");
+
+        let (shot, _) = agent.call("screenshot", json!({ "machine": machine })).await;
+        assert_eq!((&shot[0]["type"], &shot[0]["mimeType"]), (&json!("image"), &json!("image/png")));
+        let (_, failed) = agent.call("type_text", json!({ "machine": machine, "text": "Xin chào\n" })).await;
+        assert!(!failed && b.os.got(Injected::Text("Xin chào".into())) && b.os.got(Injected::Key(KeyCode::Enter, true)));
+        agent.call("press_keys", json!({ "machine": machine, "keys": "ctrl+s" })).await;
+        let keys: Vec<_> = b.os.injected().into_iter().filter(|i| matches!(i, Injected::Key(..))).collect();
+        assert_eq!(
+            keys[keys.len() - 4..],
+            [(KeyCode::ControlLeft, true), (KeyCode::KeyS, true), (KeyCode::KeyS, false), (KeyCode::ControlLeft, false)]
+                .map(|(key, pressed)| Injected::Key(key, pressed))
+        );
+        agent.call("write_clipboard", json!({ "machine": machine, "text": "from the agent" })).await;
+        let (read, _) = agent.call("read_clipboard", json!({ "machine": machine })).await;
+        assert_eq!(read[0]["text"], "from the agent");
+        let file = a.file("build.log", b"log");
+        let (_, failed) = agent.call("send_file", json!({ "machine": machine, "path": file })).await;
+        assert!(!failed);
+        eventually("the file to arrive", || b.dir.join("downloads").join("build.log").exists()).await;
+
+        // The Stop button.
+        b.coord.stop_agents();
+        assert!(agent.call("click", click).await.1);
+        assert!(b.coord.snapshot().agent.allowed.is_empty());
+    });
+}
+
+#[test]
+fn a_person_takes_the_machine_back_from_an_agent_at_once() {
+    run(async {
+        let (a, b) = (Machine::start().await, Machine::start().await);
+        pair(&a, &b).await;
+        b.coord.set_agent_allowed(a.id(), true);
+        eventually("A to hear about it", || a.coord.agent_ready.read().contains(&b.id())).await;
+        let typing = AgentAction::TypeText { text: "x".repeat(8000) };
+        let (asking, target) = (Arc::clone(&a.coord), b.id());
+        let task = tokio::spawn(async move { asking.ask_as_agent(target, typing).await });
+        eventually("the agent to start typing", || b.os.injected().iter().any(|i| matches!(i, Injected::Text(_)))).await;
+
+        b.key(KeyCode::KeyA, true, NO_MODS);
+        assert!(task.await.unwrap().unwrap_err().contains("took over"));
+        let typed = b.os.injected().iter().filter(|i| matches!(i, Injected::Text(_))).count();
+        assert!(typed < 8000 / 16, "{typed}");
+        let again = AgentAction::PressKeys { keys: vec![KeyCode::Enter] };
+        assert!(a.coord.ask_as_agent(b.id(), again).await.unwrap_err().contains("paused"));
+        // Looking is still fine: the agent has to know what changed.
+        assert!(a.coord.ask_as_agent(b.id(), AgentAction::Screenshot { display: 0 }).await.is_ok());
+
+        // In Safe Mode there is no input capture; a moved pointer gives the person away.
+        *b.coord.agent_guard.lock() = Default::default();
+        let mut settings = b.coord.snapshot().settings;
+        settings.receive_only = true;
+        b.coord.update_settings(settings);
+        let point = |x| AgentAction::MovePointer { to: AgentPoint { display: 0, x, y: 10.0 } };
+        a.coord.ask_as_agent(b.id(), point(10.0)).await.unwrap();
+        b.os.move_cursor(900.0, 500.0);
+        assert!(a.coord.ask_as_agent(b.id(), point(20.0)).await.unwrap_err().contains("took over"));
+    });
+}
+
+#[test]
 fn a_sent_file_lands_in_the_other_machines_downloads() {
     run(async {
         let (a, b) = (Machine::start().await, Machine::start().await);
@@ -608,7 +849,7 @@ fn a_monitor_plugged_in_while_connected_shows_up_on_the_other_machine() {
         let (a, b) = (Machine::start().await, Machine::start().await);
         pair(&a, &b).await;
         let displays_of_b = || {
-            let layout = a.coord.snapshot().layout;
+            let layout = a.coord.layout.read();
             layout.node(b.id()).map_or(0, |n| n.displays.len())
         };
         assert_eq!(displays_of_b(), 1);
@@ -653,7 +894,7 @@ fn settings_survive_a_restart() {
     saved.settings.sync_clipboard = false;
     saved.settings.lock_to_current_screen = true;
     saved.trusted.insert(Uuid::new_v4(), [7; 32]);
-    saved.layout_offsets.insert(Uuid::new_v4(), (1.5, -2.0));
+    saved.positions.insert(Uuid::new_v4(), (1.5, -2.0));
     std::fs::write(&path, serde_json::to_string(&saved).unwrap()).unwrap();
 
     let loaded = load_persisted_state(&path);
@@ -664,7 +905,7 @@ fn settings_survive_a_restart() {
     assert!(loaded.settings.lock_to_current_screen);
     assert_eq!(loaded.self_id, saved.self_id);
     assert_eq!(loaded.trusted, saved.trusted);
-    assert_eq!(loaded.layout_offsets, saved.layout_offsets);
+    assert_eq!(loaded.positions, saved.positions);
 }
 
 #[test]

@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Bump on any wire-format change; peers with different versions refuse to pair.
-pub const PROTOCOL_VERSION: u16 = 4;
+pub const PROTOCOL_VERSION: u16 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct PeerId(pub Uuid);
@@ -51,7 +51,27 @@ pub struct DisplayInfo {
     pub height: f32,
     /// DPI scale factor (e.g. 1.0, 1.5, 2.0).
     pub scale_factor: f32,
+    /// Diagonal of the panel in millimetres, or 0 when the OS doesn't know it.
+    #[serde(default)]
+    pub diagonal_mm: f32,
     pub is_primary: bool,
+}
+
+/// Canvas units per inch. A 96 dpi screen has one unit per pixel.
+const UNITS_PER_INCH: f32 = 96.0;
+const MM_PER_INCH: f32 = 25.4;
+
+impl DisplayInfo {
+    /// Size of one OS pixel on the shared canvas, which has physical size.
+    pub fn unit_scale(&self) -> f32 {
+        let pixels = self.width.hypot(self.height);
+        let dpi = pixels / (self.diagonal_mm / MM_PER_INCH);
+        // Projectors, virtual machines and some TVs report nonsense.
+        if (35.0..=400.0).contains(&dpi) {
+            return UNITS_PER_INCH / dpi;
+        }
+        1.0 / self.scale_factor.clamp(1.0, 4.0)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -183,21 +203,33 @@ pub enum ControlPacket {
     },
     ClipboardText {
         text: String,
+        html: Option<String>,
+        rtf: Option<Vec<u8>>,
     },
     ClipboardImage {
         png: Vec<u8>,
     },
-    /// The files of these finished transfers are what the sender has copied.
+    /// Closes `batch`: everything in it was sent, and these are its top-level
+    /// files and folders, which is what the sender has copied.
     ClipboardFiles {
-        transfer_ids: Vec<Uuid>,
+        batch: Uuid,
+        roots: Vec<String>,
+        /// Every folder in the batch, so that empty ones arrive too.
+        folders: Vec<String>,
+        file_count: u32,
+    },
+    /// The sender copied something it did not bring along, and why.
+    ClipboardSkipped {
+        reason: String,
     },
     /// Starts a file transfer. Its chunks and `FileEnd` follow on the same stream.
     FileOffer {
         transfer_id: Uuid,
+        /// For a clipboard file, its path inside the batch, separated by `/`.
         filename: String,
         size: u64,
-        /// Part of a clipboard copy, not a file the user sent explicitly.
-        for_clipboard: bool,
+        /// Set when this is part of a clipboard copy, not a file the user sent.
+        clipboard_batch: Option<Uuid>,
     },
     FileChunk {
         transfer_id: Uuid,
@@ -227,6 +259,73 @@ pub enum ControlPacket {
     },
     /// The user of the connecting machine says the codes match.
     PairConfirmed,
+    /// Whether AI agents running on the receiver may use the sender.
+    AgentAccess {
+        allowed: bool,
+    },
+    /// An AI agent on the sender wants this done on the receiver.
+    AgentRequest {
+        id: Uuid,
+        action: AgentAction,
+    },
+    AgentResponse {
+        id: Uuid,
+        result: Result<AgentReply, String>,
+    },
+}
+
+/// A position on a screenshot of one display (counted from 0).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct AgentPoint {
+    pub display: u32,
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum AgentAction {
+    Screenshot { display: u32 },
+    MovePointer { to: AgentPoint },
+    Click { at: AgentPoint, button: MouseBtn, count: u8 },
+    Drag { from: AgentPoint, to: AgentPoint },
+    Scroll { at: AgentPoint, dx: f32, dy: f32 },
+    TypeText { text: String },
+    /// Pressed together, in this order.
+    PressKeys { keys: Vec<KeyCode> },
+    ReadClipboard,
+    WriteClipboard { text: String },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum AgentReply {
+    Done,
+    Screenshot { png: Vec<u8>, width: u32, height: u32 },
+    Clipboard { text: Option<String> },
+}
+
+/// Long edge of the screenshots agents get. Larger ones cost more to look at
+/// without being any easier to read for them.
+const SCREENSHOT_EDGE: f32 = 1568.0;
+
+/// Size of an agent's screenshot of `display`. Agents answer with positions on
+/// that screenshot, so both directions have to agree on it.
+pub fn screenshot_size(display: &DisplayInfo) -> (u32, u32) {
+    let shrink = (SCREENSHOT_EDGE / display.width.max(display.height).max(1.0)).min(1.0);
+    let side = |length: f32| ((length * shrink).round() as u32).max(1);
+    (side(display.width), side(display.height))
+}
+
+/// Where a position on that screenshot is, in the machine's OS coordinates.
+pub fn screenshot_to_os(display: &DisplayInfo, x: f32, y: f32) -> Option<(f32, f32)> {
+    let (width, height) = screenshot_size(display);
+    let (width, height) = (width as f32, height as f32);
+    if !(0.0..=width).contains(&x) || !(0.0..=height).contains(&y) {
+        return None;
+    }
+    Some((
+        display.x + (x * display.width / width).min(display.width - 1.0),
+        display.y + (y * display.height / height).min(display.height - 1.0),
+    ))
 }
 
 impl ControlPacket {
@@ -237,6 +336,9 @@ impl ControlPacket {
             Self::ClipboardText { .. }
                 | Self::ClipboardImage { .. }
                 | Self::ClipboardFiles { .. }
+                | Self::ClipboardSkipped { .. }
+                | Self::AgentRequest { .. }
+                | Self::AgentResponse { .. }
                 | Self::FileOffer { .. }
                 | Self::FileChunk { .. }
                 | Self::FileEnd { .. }

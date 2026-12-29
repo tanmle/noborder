@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import { AlertTriangle, RefreshCw, SlidersHorizontal } from "lucide-react";
+import { AlertTriangle, RefreshCw, SlidersHorizontal, X } from "lucide-react";
 import { Devices } from "./Devices";
 import { ScreenMap } from "./ScreenMap";
 import { Settings, UpdateButton, type Updater } from "./Settings";
@@ -249,6 +249,20 @@ export default function App() {
             onClick={async () => setState(await invoke<DashboardState>("request_permissions"))}
           >
             Grant access
+          </button>
+        </div>
+      )}
+
+      {state.notice && (
+        <div className="banner" role="status">
+          <AlertTriangle size={14} aria-hidden="true" />
+          <span>{state.notice}</span>
+          <button
+            className="btn-icon"
+            aria-label="Dismiss"
+            onClick={async () => setState(await invoke<DashboardState>("dismiss_notice"))}
+          >
+            <X size={14} />
           </button>
         </div>
       )}

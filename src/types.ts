@@ -8,6 +8,7 @@ export interface DisplayInfo {
   width: number;
   height: number;
   scale_factor: number;
+  diagonal_mm: number;
   is_primary: boolean;
 }
 
@@ -18,6 +19,8 @@ export interface PeerLayoutNode {
   offset_x: number;
   offset_y: number;
   displays: DisplayInfo[];
+  /** Left, top, right and bottom on the map, which has physical size. */
+  bounds: [number, number, number, number];
 }
 
 export interface DiscoveredPeer {
@@ -60,6 +63,7 @@ export interface AppSettings {
   auto_connect: boolean;
   launch_at_startup: boolean;
   switch_hotkeys: boolean;
+  agent_server: boolean;
 }
 
 export type ToggleKey = {
@@ -98,6 +102,8 @@ declare global {
   interface Window {
     /** The state when the window was created, set by the Rust side before the page loads. */
     __NOBORDER_STATE__?: DashboardState | null;
+    /** Set in the small sign shown while an AI agent uses this machine. */
+    __NOBORDER_AGENT__?: string;
   }
 }
 
@@ -113,7 +119,6 @@ export interface DashboardState {
   active_peer_id: string;
   layout: {
     nodes: PeerLayoutNode[];
-    corner_deadzone_px: number;
   };
   switch_order: string[];
   discovered: DiscoveredPeer[];
@@ -121,6 +126,19 @@ export interface DashboardState {
   trusted_peer_ids: string[];
   pending_pairs: PendingPair[];
   settings: AppSettings;
+  agent: AgentState;
+  /** Something that did not go as expected, until it is dismissed. */
+  notice: string | null;
+}
+
+export interface AgentState {
+  /** Address of the MCP server while it runs. */
+  url: string | null;
+  token: string;
+  /** Machines whose agents may use this one. */
+  allowed: string[];
+  /** Connected machines that let agents here use them. */
+  ready: string[];
 }
 
 export interface Device {

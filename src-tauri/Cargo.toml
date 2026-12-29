@@ -27,4 +27,8 @@ uuid.workspace = true
 parking_lot.workspace = true
 dirs = "5"
 ring = "0.17"
+base64 = "0.22"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }

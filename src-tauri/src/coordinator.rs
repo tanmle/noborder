@@ -5,12 +5,13 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Result};
+use anyhow::Result;
 use noborder_clipboard::{
-    decode_png, encode_png, ClipboardContent, FileReceiver, FileTransferProgress, OutgoingFile,
+    decode_png, encode_png, ClipboardBatch, ClipboardContent, FileReceiver, FileTransferProgress,
+    OutgoingFile, RichText,
 };
 use noborder_core::{
-    switch_hotkey_index, translate_key_for_os, ControlPacket, DatagramPacket, InputRouter, KeyCode,
+    switch_hotkey_index, translate_key_for_os, AgentReply, ControlPacket, DatagramPacket, InputRouter, KeyCode,
     MouseBtn, OsKind, PeerId, PeerLayoutNode, RouteAction, VirtualLayout,
 };
 use noborder_input::LocalInputEvent;
@@ -20,16 +21,19 @@ use noborder_net::{
 };
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{mpsc, Notify};
-use tracing::{debug, info, warn};
+use tokio::sync::{mpsc, oneshot, Notify};
+use tokio::task::AbortHandle;
+use tracing::{info, warn};
 use uuid::Uuid;
 
+use crate::agent::AgentGuard;
+use crate::mcp::McpServer;
 use crate::platform::Platform;
 
-/// Copied files are sent along on a screen switch only up to these limits;
-/// bigger ones are for the explicit "send file" path.
-const MAX_CLIPBOARD_FILES: usize = 64;
-const MAX_CLIPBOARD_FILES_BYTES: u64 = 100 * 1024 * 1024;
+/// What fits in one packet, with room to spare.
+const MAX_CLIPBOARD_BYTES: usize = 60 * 1024 * 1024;
+/// Another app can have the clipboard open for a moment, and Wi-Fi can blink.
+const CLIPBOARD_ATTEMPTS: u32 = 3;
 /// While we control a peer: how often it is checked on...
 const WATCH_INTERVAL: Duration = Duration::from_millis(100);
 /// ...and how long it may stay silent before the mouse and keyboard come home.
@@ -51,15 +55,28 @@ pub struct AppSettings {
     pub auto_connect: bool,
     pub launch_at_startup: bool,
     pub switch_hotkeys: bool,
+    /// Runs the MCP server that AI agents on this machine connect to.
+    pub agent_server: bool,
+}
+
+/// The name the user gave this computer.
+fn computer_name() -> String {
+    // Apps opened from the Finder have no HOSTNAME to read.
+    #[cfg(target_os = "macos")]
+    let named = std::process::Command::new("/usr/sbin/scutil")
+        .args(["--get", "ComputerName"])
+        .output()
+        .ok()
+        .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string());
+    #[cfg(not(target_os = "macos"))]
+    let named = std::env::var("COMPUTERNAME").or_else(|_| std::env::var("HOSTNAME")).ok();
+    named.filter(|name| !name.is_empty()).unwrap_or_else(|| "My-Computer".into())
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
-        let hostname = std::env::var("COMPUTERNAME")
-            .or_else(|_| std::env::var("HOSTNAME"))
-            .unwrap_or_else(|_| "My-Computer".into());
         Self {
-            device_name: hostname,
+            device_name: computer_name(),
             swap_cmd_ctrl: true,
             sync_clipboard: true,
             corner_deadzone_px: 24.0,
@@ -68,6 +85,7 @@ impl Default for AppSettings {
             auto_connect: false,
             launch_at_startup: false,
             switch_hotkeys: true,
+            agent_server: false,
         }
     }
 }
@@ -82,8 +100,43 @@ struct PersistedState {
     settings: AppSettings,
     #[serde(default)]
     aliases: HashMap<Uuid, String>,
+    /// Where each machine sits next to this one, on the physical canvas.
+    #[serde(default)]
+    positions: HashMap<Uuid, (f32, f32)>,
+    /// The same in pixels, from before v0.6. Used once per machine.
     #[serde(default)]
     layout_offsets: HashMap<Uuid, (f32, f32)>,
+    /// Machines whose AI agents may use this one. Can include this one itself.
+    #[serde(default)]
+    agent_allowed: HashSet<Uuid>,
+    /// What an agent has to show to the MCP server.
+    #[serde(default)]
+    agent_token: String,
+}
+
+/// A machine on the map, with its edges already worked out.
+#[derive(Debug, Clone, Serialize)]
+pub struct LayoutNodeDto {
+    #[serde(flatten)]
+    node: PeerLayoutNode,
+    /// `(min_x, min_y, max_x, max_y)` on the canvas.
+    bounds: (f32, f32, f32, f32),
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct LayoutDto {
+    nodes: Vec<LayoutNodeDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct AgentDto {
+    /// Address of the MCP server while it runs.
+    pub url: Option<String>,
+    pub token: String,
+    /// Machines whose agents may use this one.
+    pub allowed: Vec<String>,
+    /// Connected machines that let agents here use them.
+    pub ready: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -121,7 +174,7 @@ pub struct DashboardStateDto {
     pub port: u16,
     pub has_permissions: bool,
     pub active_peer_id: String,
-    pub layout: VirtualLayout,
+    pub layout: LayoutDto,
     /// Machines in the order Ctrl+Alt+F1, F2... select them.
     pub switch_order: Vec<String>,
     pub discovered: Vec<DiscoveredPeer>,
@@ -129,6 +182,9 @@ pub struct DashboardStateDto {
     pub trusted_peer_ids: Vec<String>,
     pub pending_pairs: Vec<PendingPairDto>,
     pub settings: AppSettings,
+    pub agent: AgentDto,
+    /// Something that did not go as the user expects, until they dismiss it.
+    pub notice: Option<String>,
 }
 
 /// Something the window should show, if there is one.
@@ -137,6 +193,9 @@ pub enum UiEvent {
     /// Another machine asks to pair and someone has to answer soon.
     PairRequest,
     FileProgress(FileTransferProgress),
+    /// An AI agent started using this machine (with the name of the machine it
+    /// runs on), or stopped.
+    AgentActive(Option<String>),
 }
 
 pub struct Config {
@@ -148,6 +207,8 @@ pub struct Config {
     /// Preferred UDP port; another one is used if it is taken.
     pub port: u16,
     pub discovery: bool,
+    /// Preferred TCP port of the MCP server, on this machine only.
+    pub agent_port: u16,
     pub platform: Arc<dyn Platform>,
     pub on_ui_event: Box<dyn Fn(UiEvent) + Send + Sync>,
 }
@@ -159,24 +220,38 @@ struct PeerInfo {
 }
 
 pub struct Coordinator {
-    self_id: PeerId,
-    platform: Arc<dyn Platform>,
-    on_ui_event: Box<dyn Fn(UiEvent) + Send + Sync>,
-    net: NetNode,
+    pub(crate) self_id: PeerId,
+    pub(crate) platform: Arc<dyn Platform>,
+    pub(crate) on_ui_event: Box<dyn Fn(UiEvent) + Send + Sync>,
+    pub(crate) net: NetNode,
     discovery: Option<MdnsDiscovery>,
     files: FileReceiver,
     layout: RwLock<VirtualLayout>,
-    router: RwLock<InputRouter>,
+    pub(crate) router: RwLock<InputRouter>,
     settings: RwLock<AppSettings>,
     discovered: RwLock<Vec<DiscoveredPeer>>,
     peers: RwLock<HashMap<PeerId, PeerInfo>>,
     pending_pairs: RwLock<Vec<PendingPairDto>>,
     aliases: RwLock<HashMap<Uuid, String>>,
-    layout_offsets: RwLock<HashMap<Uuid, (f32, f32)>>,
+    positions: RwLock<HashMap<Uuid, (f32, f32)>>,
+    pixel_offsets: Mutex<HashMap<Uuid, (f32, f32)>>,
     manually_disconnected: RwLock<HashSet<PeerId>>,
     reconnecting: Mutex<HashSet<PeerId>>,
     /// Per peer, the local clipboard change count that peer is in sync with.
     clipboard_synced: Mutex<HashMap<PeerId, u64>>,
+    /// The change count on its way to each peer, and how to call it off.
+    clipboard_sending: Mutex<HashMap<PeerId, (u64, AbortHandle)>>,
+    notice: Mutex<Option<String>>,
+    pub(crate) agent_guard: Mutex<AgentGuard>,
+    /// One agent action at a time.
+    pub(crate) agent_turn: tokio::sync::Mutex<()>,
+    pub(crate) agent_allowed: RwLock<HashSet<Uuid>>,
+    /// Connected machines that let agents here use them.
+    pub(crate) agent_ready: RwLock<HashSet<PeerId>>,
+    pub(crate) agent_waiting: Mutex<HashMap<Uuid, (PeerId, oneshot::Sender<Result<AgentReply, String>>)>>,
+    pub(crate) agent_token: String,
+    agent_port: u16,
+    mcp: Mutex<Option<McpServer>>,
     swallow_local: Arc<AtomicBool>,
     remote_controlled: AtomicBool,
     /// When control last moved to a peer, from which its silence is counted.
@@ -189,7 +264,7 @@ pub struct Coordinator {
     /// Wakes the watchdog, which only runs while there is a peer to watch.
     entered_remote: Notify,
     input_tx: mpsc::UnboundedSender<LocalInputEvent>,
-    capture_running: AtomicBool,
+    pub(crate) capture_running: AtomicBool,
     buttons_mask: AtomicU32,
     seq: AtomicU32,
     epoch: Instant,
@@ -206,6 +281,7 @@ impl Coordinator {
             clipboard_dir,
             port,
             discovery,
+            agent_port,
             platform,
             on_ui_event,
         } = config;
@@ -218,7 +294,10 @@ impl Coordinator {
             trusted,
             settings,
             aliases,
+            positions,
             layout_offsets,
+            agent_allowed,
+            agent_token,
         } = load_persisted_state(&state_path);
         let self_id = PeerId(self_id);
         let trusted: HashMap<PeerId, Fingerprint> =
@@ -286,10 +365,21 @@ impl Coordinator {
             peers: RwLock::new(HashMap::new()),
             pending_pairs: RwLock::new(Vec::new()),
             aliases: RwLock::new(aliases),
-            layout_offsets: RwLock::new(layout_offsets),
+            positions: RwLock::new(positions),
+            pixel_offsets: Mutex::new(layout_offsets),
             manually_disconnected: RwLock::new(HashSet::new()),
             reconnecting: Mutex::new(HashSet::new()),
             clipboard_synced: Mutex::new(HashMap::new()),
+            clipboard_sending: Mutex::new(HashMap::new()),
+            notice: Mutex::new(None),
+            agent_guard: Mutex::new(AgentGuard::default()),
+            agent_turn: tokio::sync::Mutex::new(()),
+            agent_allowed: RwLock::new(agent_allowed),
+            agent_ready: RwLock::new(HashSet::new()),
+            agent_waiting: Mutex::new(HashMap::new()),
+            agent_token,
+            agent_port,
+            mcp: Mutex::new(None),
             swallow_local,
             remote_controlled: AtomicBool::new(false),
             entered_at: Mutex::new(Instant::now()),
@@ -365,6 +455,7 @@ impl Coordinator {
             }
         });
 
+        coord.apply_agent_server().await;
         info!("NoBorder Coordinator ready (peer_id={})", self_id.0);
         Ok(coord)
     }
@@ -399,10 +490,21 @@ impl Coordinator {
             })
             .collect();
         drop(unresponsive);
-        let mut layout = self.layout.read().clone();
-        for node in &mut layout.nodes {
-            node.name = named(node.peer_id.0, &node.name);
-        }
+        let (nodes, switch_order) = {
+            let layout = self.layout.read();
+            let nodes = layout.nodes.iter().cloned().map(|mut node| {
+                node.name = named(node.peer_id.0, &node.name);
+                LayoutNodeDto { bounds: node.bounds(), node }
+            });
+            (nodes.collect(), layout.switch_order())
+        };
+        let ids = |ids: &mut dyn Iterator<Item = Uuid>| ids.map(|id| id.to_string()).collect();
+        let agent = AgentDto {
+            url: self.mcp.lock().as_ref().map(McpServer::url),
+            token: self.agent_token.clone(),
+            allowed: ids(&mut self.agent_allowed.read().iter().copied()),
+            ready: ids(&mut self.agent_ready.read().iter().map(|id| id.0)),
+        };
         DashboardStateDto {
             version: env!("CARGO_PKG_VERSION"),
             self_id: self.self_id.0.to_string(),
@@ -413,13 +515,15 @@ impl Coordinator {
             port: self.port,
             has_permissions: self.platform.has_input_permissions(),
             active_peer_id: self.router.read().active().0.to_string(),
-            switch_order: layout.switch_order().iter().map(|id| id.0.to_string()).collect(),
-            layout,
+            switch_order: switch_order.iter().map(|id| id.0.to_string()).collect(),
+            layout: LayoutDto { nodes },
             discovered,
             peers,
             trusted_peer_ids: self.net.trusted_peers().keys().map(|id| id.0.to_string()).collect(),
             pending_pairs: self.pending_pairs.read().clone(),
             settings,
+            agent,
+            notice: self.notice.lock().clone(),
         }
     }
 
@@ -427,6 +531,60 @@ impl Coordinator {
     pub fn set_ui_visible(&self, visible: bool) {
         if let Some(discovery) = &self.discovery {
             discovery.set_active(visible);
+        }
+    }
+
+    pub fn dismiss_notice(&self) {
+        *self.notice.lock() = None;
+    }
+
+    fn notify(&self, notice: String) {
+        warn!("{notice}");
+        *self.notice.lock() = Some(notice);
+        self.state_changed();
+    }
+
+    /// This machine and the connected ones.
+    pub(crate) fn machines(&self) -> Vec<PeerLayoutNode> {
+        self.layout.read().nodes.clone()
+    }
+
+    pub(crate) fn name_of(&self, peer: PeerId) -> String {
+        if let Some(alias) = self.aliases.read().get(&peer.0) {
+            return alias.clone();
+        }
+        if peer == self.self_id {
+            return self.settings.read().device_name.clone();
+        }
+        self.peers.read().get(&peer).map_or_else(|| "another machine".into(), |p| p.name.clone())
+    }
+
+    /// Lets AI agents running on `peer` use this machine, or stops them.
+    pub fn set_agent_allowed(&self, peer: PeerId, allowed: bool) {
+        if allowed {
+            self.agent_allowed.write().insert(peer.0);
+        } else {
+            self.agent_allowed.write().remove(&peer.0);
+            self.end_agent_session(peer);
+        }
+        self.save_state();
+        if peer != self.self_id {
+            let _ = self.net.send_control(peer, ControlPacket::AgentAccess { allowed });
+        }
+    }
+
+    /// Starts or stops the MCP server to match the settings.
+    pub async fn apply_agent_server(self: &Arc<Self>) {
+        if !self.settings.read().agent_server {
+            *self.mcp.lock() = None;
+            return;
+        }
+        if self.mcp.lock().is_some() {
+            return;
+        }
+        match McpServer::start(self, self.agent_port).await {
+            Ok(server) => *self.mcp.lock() = Some(server),
+            Err(e) => self.notify(format!("The server for AI agents could not start: {e}")),
         }
     }
 
@@ -477,7 +635,9 @@ impl Coordinator {
     /// Unpairs a machine: it has to be approved or given the PIN again.
     pub fn forget_peer(&self, peer_id: PeerId) {
         self.net.forget_peer(peer_id);
-        self.layout_offsets.write().remove(&peer_id.0);
+        self.positions.write().remove(&peer_id.0);
+        self.pixel_offsets.lock().remove(&peer_id.0);
+        self.agent_allowed.write().remove(&peer_id.0);
         self.disconnect_peer(peer_id);
         self.save_state();
     }
@@ -501,7 +661,7 @@ impl Coordinator {
     fn record_layout_offsets(&self) {
         {
             let layout = self.layout.read();
-            let mut offsets = self.layout_offsets.write();
+            let mut offsets = self.positions.write();
             for node in &layout.nodes {
                 if let Some(delta) = layout.peer_delta(self.self_id, node.peer_id) {
                     if node.peer_id != self.self_id {
@@ -570,7 +730,7 @@ impl Coordinator {
     async fn stream_file(&self, peer_id: PeerId, file: &mut OutgoingFile) -> Result<()> {
         const REPORT_EVERY: u64 = 2 * 1024 * 1024;
         let mut stream = self.net.open_bulk(peer_id).await?;
-        stream.send(&file.offer(false)).await?;
+        stream.send(&file.offer()).await?;
         let mut reported = 0;
         while let Some(packet) = file.next_packet()? {
             stream.send(&packet).await?;
@@ -588,7 +748,7 @@ impl Coordinator {
         self.net.shutdown().await;
     }
 
-    fn state_changed(&self) {
+    pub(crate) fn state_changed(&self) {
         (self.on_ui_event)(UiEvent::StateChanged);
     }
 
@@ -600,7 +760,10 @@ impl Coordinator {
             trusted: self.net.trusted_peers().into_iter().map(|(id, fp)| (id.0, fp)).collect(),
             settings: self.settings.read().clone(),
             aliases: self.aliases.read().clone(),
-            layout_offsets: self.layout_offsets.read().clone(),
+            positions: self.positions.read().clone(),
+            layout_offsets: self.pixel_offsets.lock().clone(),
+            agent_allowed: self.agent_allowed.read().clone(),
+            agent_token: self.agent_token.clone(),
         };
         if let Ok(json) = serde_json::to_string_pretty(&state) {
             if let Err(e) = write_atomic(&self.state_path, json.as_bytes()) {
@@ -681,6 +844,7 @@ impl Coordinator {
         if let Some((x, y)) = landing {
             self.platform.move_cursor(x, y);
         }
+        self.platform.unpark_cursor();
     }
 
     fn return_home(&self, landing: Option<(f32, f32)>) {
@@ -754,6 +918,13 @@ impl Coordinator {
         }
         let active = self.router.read().active();
         let is_remote = active != self.self_id;
+        if !is_remote {
+            let distance = match &ev {
+                LocalInputEvent::MouseMove { dx, dy, .. } => Some(dx.hypot(*dy)),
+                _ => None,
+            };
+            self.note_user_input(distance);
+        }
 
         match ev {
             LocalInputEvent::MouseMove { x, y, dx, dy } => {
@@ -883,7 +1054,9 @@ impl Coordinator {
                 self.manually_disconnected.write().remove(&peer_id);
                 // A restarted peer counts from the beginning again.
                 self.pointer_seq.lock().remove(&peer_id);
-                let saved_offset = self.layout_offsets.read().get(&peer_id.0).copied();
+                let position = self.positions.read().get(&peer_id.0).copied();
+                let in_pixels = self.pixel_offsets.lock().remove(&peer_id.0);
+                let saved_offset = position.or(in_pixels);
                 {
                     let mut layout = self.layout.write();
                     layout.upsert_node(PeerLayoutNode {
@@ -899,9 +1072,13 @@ impl Coordinator {
                             .node(self.self_id)
                             .map_or((0.0, 0.0), |n| (n.offset_x, n.offset_y));
                         layout.move_node(peer_id, sx + dx, sy + dy);
+                        if position.is_none() {
+                            // Same side as before, moved up against the edge again.
+                            layout.snap_node(peer_id);
+                        }
                     }
                 }
-                if saved_offset.is_none() {
+                if position.is_none() {
                     self.record_layout_offsets();
                 }
                 self.peers.write().insert(peer_id, PeerInfo { name, os, addr });
@@ -909,6 +1086,8 @@ impl Coordinator {
                 self.clipboard_synced
                     .lock()
                     .insert(peer_id, self.platform.clipboard_change_count());
+                let allowed = self.agent_allowed.read().contains(&peer_id.0);
+                let _ = self.net.send_control(peer_id, ControlPacket::AgentAccess { allowed });
                 if saved_offset.is_some() || self.self_id.0 < peer_id.0 {
                     if let Some((dx, dy)) = self.layout.read().peer_delta(self.self_id, peer_id) {
                         let _ = self
@@ -933,6 +1112,9 @@ impl Coordinator {
                 }
                 self.layout.write().remove_node(peer_id);
                 self.clipboard_synced.lock().remove(&peer_id);
+                self.agent_ready.write().remove(&peer_id);
+                self.agent_waiting.lock().retain(|_, (peer, _)| *peer != peer_id);
+                self.end_agent_session(peer_id);
                 self.unresponsive.lock().remove(&peer_id);
                 for aborted in self.files.abort_from(peer_id) {
                     (self.on_ui_event)(UiEvent::FileProgress(aborted));
@@ -944,6 +1126,7 @@ impl Coordinator {
                 match packet {
                     DatagramPacket::MouseMoveAbs { seq, x, y } => {
                         if self.is_newest_pointer(from, seq) {
+                            self.note_user_input(None);
                             self.platform.move_cursor(x, y);
                         }
                     }
@@ -957,6 +1140,7 @@ impl Coordinator {
             NetEvent::Control { from, packet } => match packet {
                 ControlPacket::EnterScreen { x, y, .. } => {
                     self.remote_controlled.store(true, Ordering::Relaxed);
+                    self.note_user_input(None);
                     self.platform.release_modifiers();
                     self.platform.move_cursor(x, y);
                     return;
@@ -975,6 +1159,14 @@ impl Coordinator {
                     self.layout.write().apply_peer_delta(self.self_id, from, dx, dy);
                     self.record_layout_offsets();
                 }
+                ControlPacket::AgentAccess { allowed } => {
+                    let mut ready = self.agent_ready.write();
+                    if allowed {
+                        ready.insert(from);
+                    } else {
+                        ready.remove(&from);
+                    }
+                }
                 ControlPacket::DisplaysChanged { displays } => {
                     let mut layout = self.layout.write();
                     if let Some(node) = layout.nodes.iter_mut().find(|n| n.peer_id == from) {
@@ -985,6 +1177,7 @@ impl Coordinator {
                     // Marks older motion as outdated. If newer motion was already
                     // applied, the next packet puts the cursor back there.
                     self.is_newest_pointer(from, seq);
+                    self.note_user_input(None);
                     self.platform.move_cursor(x, y);
                     self.platform.mouse_button(button, pressed);
                     return;
@@ -995,6 +1188,7 @@ impl Coordinator {
                     modifiers,
                     source_os,
                 } => {
+                    self.note_user_input(None);
                     let swap = self.settings.read().swap_cmd_ctrl;
                     let (key, modifiers) =
                         translate_key_for_os(key, modifiers, source_os, OsKind::current(), swap);
@@ -1063,80 +1257,152 @@ impl Coordinator {
     }
 
     /// Sends the local clipboard to `peer` if it changed since they last matched.
+    /// It only counts as sent once it is, so a failure is made up for next time.
     fn push_clipboard(self: &Arc<Self>, peer: PeerId) {
         if !self.settings.read().sync_clipboard {
             return;
         }
         let count = self.platform.clipboard_change_count();
-        if self.clipboard_synced.lock().insert(peer, count) == Some(count) {
+        if self.clipboard_synced.lock().get(&peer) == Some(&count) {
             return;
         }
+        let mut sending = self.clipboard_sending.lock();
+        if let Some((sent, task)) = sending.get(&peer) {
+            if *sent == count && !task.is_finished() {
+                return;
+            }
+            // Something newer was copied: don't finish sending the old one.
+            task.abort();
+        }
         let c = Arc::clone(self);
-        tokio::spawn(async move {
-            let platform = Arc::clone(&c.platform);
-            let read = tokio::task::spawn_blocking(move || platform.read_clipboard()).await;
-            if let Ok(Some(content)) = read {
-                if let Err(e) = c.send_clipboard(peer, content).await {
-                    debug!("Clipboard not sent: {}", e);
+        let task = tokio::spawn(async move {
+            for attempt in 1..=CLIPBOARD_ATTEMPTS {
+                match c.send_clipboard(peer).await {
+                    Ok(true) => {
+                        let mut synced = c.clipboard_synced.lock();
+                        // It may have received something newer in the meantime.
+                        let newest = synced.entry(peer).or_insert(count);
+                        *newest = count.max(*newest);
+                        return;
+                    }
+                    Ok(false) => {}
+                    Err(e) => warn!("Clipboard not sent (attempt {attempt}): {e}"),
                 }
+                tokio::time::sleep(Duration::from_millis(200)).await;
             }
         });
+        sending.insert(peer, (count, task.abort_handle()));
     }
 
-    async fn send_clipboard(&self, peer: PeerId, content: ClipboardContent) -> Result<()> {
+    /// `Ok(false)` if there was nothing to read.
+    async fn send_clipboard(&self, peer: PeerId) -> Result<bool> {
+        let platform = Arc::clone(&self.platform);
+        let Some(content) = tokio::task::spawn_blocking(move || platform.read_clipboard()).await? else {
+            return Ok(false);
+        };
         match content {
-            ClipboardContent::Text(text) => {
-                self.net.send_bulk(peer, &[ControlPacket::ClipboardText { text }]).await
+            ClipboardContent::Text(RichText { text, html, rtf }) => {
+                if text.len() > MAX_CLIPBOARD_BYTES - 2 * 8 * 1024 * 1024 {
+                    self.skip_clipboard(peer, "The copied text is too long, so it stayed behind".into()).await?;
+                    return Ok(true);
+                }
+                self.net.send_bulk(peer, &[ControlPacket::ClipboardText { text, html, rtf }]).await?;
             }
             ClipboardContent::Image { width, height, rgba } => {
                 let png =
                     tokio::task::spawn_blocking(move || encode_png(width, height, &rgba)).await??;
-                self.net.send_bulk(peer, &[ControlPacket::ClipboardImage { png }]).await
+                if png.len() > MAX_CLIPBOARD_BYTES {
+                    self.skip_clipboard(peer, "The copied image is too large, so it stayed behind".into()).await?;
+                    return Ok(true);
+                }
+                self.net.send_bulk(peer, &[ControlPacket::ClipboardImage { png }]).await?;
             }
             ClipboardContent::Files(paths) => {
-                let files = open_clipboard_files(&paths)?;
-                let mut stream = self.net.open_bulk(peer).await?;
-                let mut transfer_ids = Vec::with_capacity(files.len());
-                for mut file in files {
-                    stream.send(&file.offer(true)).await?;
-                    while let Some(packet) = file.next_packet()? {
-                        stream.send(&packet).await?;
-                    }
-                    transfer_ids.push(file.transfer_id());
+                match tokio::task::spawn_blocking(move || ClipboardBatch::collect(&paths)).await? {
+                    Ok(batch) => self.send_clipboard_batch(peer, batch).await?,
+                    Err(reason) => self.skip_clipboard(peer, reason).await?,
                 }
-                stream.send(&ControlPacket::ClipboardFiles { transfer_ids }).await?;
-                stream.finish()
             }
         }
+        Ok(true)
+    }
+
+    async fn send_clipboard_batch(&self, peer: PeerId, batch: ClipboardBatch) -> Result<()> {
+        let id = Uuid::new_v4();
+        let mut stream = self.net.open_bulk(peer).await?;
+        let file_count = batch.files.len() as u32;
+        for (path, inside) in batch.files {
+            let mut file = OutgoingFile::open(&path)?;
+            stream.send(&file.offer_in_batch(id, inside)).await?;
+            while let Some(packet) = file.next_packet()? {
+                stream.send(&packet).await?;
+            }
+        }
+        let done = ControlPacket::ClipboardFiles {
+            batch: id,
+            roots: batch.roots,
+            folders: batch.folders,
+            file_count,
+        };
+        stream.send(&done).await?;
+        stream.finish()
+    }
+
+    /// Says so on both machines, or the user would paste something old over there.
+    async fn skip_clipboard(&self, peer: PeerId, reason: String) -> Result<()> {
+        self.notify(format!("{reason}."));
+        self.net.send_bulk(peer, &[ControlPacket::ClipboardSkipped { reason }]).await
     }
 
     fn handle_bulk(self: &Arc<Self>, BulkPacket { from, packet }: BulkPacket) {
         let sync_clipboard = self.settings.read().sync_clipboard;
         match packet {
-            ControlPacket::ClipboardText { text } => {
-                self.receive_clipboard(from, ClipboardContent::Text(text))
+            ControlPacket::ClipboardText { text, html, rtf } => {
+                self.receive_clipboard(from, ClipboardContent::Text(RichText { text, html, rtf }))
             }
             ControlPacket::ClipboardImage { png } => match decode_png(&png) {
                 Ok(image) => self.receive_clipboard(from, image),
                 Err(e) => warn!("Ignoring clipboard image: {}", e),
             },
-            ControlPacket::ClipboardFiles { transfer_ids } => {
-                let files = self.files.take_clipboard_files(&transfer_ids);
-                if !files.is_empty() {
-                    self.receive_clipboard(from, ClipboardContent::Files(files));
+            ControlPacket::ClipboardFiles { batch, roots, folders, file_count } if sync_clipboard => {
+                match self.files.finish_batch(from, batch, &roots, &folders, file_count) {
+                    Some(files) => self.receive_clipboard(from, ClipboardContent::Files(files)),
+                    None => self.notify(format!(
+                        "Files copied on {} did not arrive completely. Copy them again to retry.",
+                        self.name_of(from)
+                    )),
+                }
+            }
+            ControlPacket::ClipboardSkipped { reason } if sync_clipboard => {
+                self.notify(format!("Copied on {}: {reason}.", self.name_of(from)));
+            }
+            ControlPacket::AgentRequest { id, action } => {
+                let c = Arc::clone(self);
+                tokio::spawn(async move {
+                    let result = c.perform_for_agent(from, action).await;
+                    let _ = c.net.send_bulk(from, &[ControlPacket::AgentResponse { id, result }]).await;
+                });
+            }
+            ControlPacket::AgentResponse { id, result } => {
+                let mut waiting = self.agent_waiting.lock();
+                // Only the machine that was asked can answer.
+                if waiting.get(&id).is_some_and(|(peer, _)| *peer == from) {
+                    if let Some((_, answer)) = waiting.remove(&id) {
+                        let _ = answer.send(result);
+                    }
                 }
             }
             ControlPacket::FileOffer {
                 transfer_id,
                 filename,
                 size,
-                for_clipboard,
+                clipboard_batch,
             } => {
                 // Chunks of an offer we don't register are dropped as unknown.
-                if for_clipboard && !(sync_clipboard && size <= MAX_CLIPBOARD_FILES_BYTES) {
+                if clipboard_batch.is_some() && !sync_clipboard {
                     return;
                 }
-                if let Err(e) = self.files.offer(from, transfer_id, &filename, size, for_clipboard) {
+                if let Err(e) = self.files.offer(from, transfer_id, &filename, size, clipboard_batch) {
                     warn!("Cannot receive {}: {}", filename, e);
                 }
             }
@@ -1175,23 +1441,6 @@ impl Coordinator {
     }
 }
 
-fn open_clipboard_files(paths: &[PathBuf]) -> Result<Vec<OutgoingFile>> {
-    if paths.len() > MAX_CLIPBOARD_FILES {
-        bail!("{} copied files are too many to bring along", paths.len());
-    }
-    let mut total = 0;
-    let mut files = Vec::with_capacity(paths.len());
-    for path in paths {
-        let file = OutgoingFile::open(path)?;
-        total += file.progress(None).total_bytes;
-        if total > MAX_CLIPBOARD_FILES_BYTES {
-            return Err(anyhow!("Copied files are too large to bring along"));
-        }
-        files.push(file);
-    }
-    Ok(files)
-}
-
 fn load_persisted_state(path: &Path) -> PersistedState {
     let read = |path: &Path| {
         let raw = std::fs::read(path).ok()?;
@@ -1217,8 +1466,14 @@ fn load_persisted_state(path: &Path) -> PersistedState {
         trusted: HashMap::new(),
         settings: AppSettings::default(),
         aliases: HashMap::new(),
+        positions: HashMap::new(),
         layout_offsets: HashMap::new(),
+        agent_allowed: HashSet::new(),
+        agent_token: String::new(),
     });
+    if state.agent_token.is_empty() {
+        state.agent_token = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
+    }
     // The alias is the only user-chosen name; otherwise follow the current hostname.
     state.settings.device_name = state
         .aliases

@@ -1,13 +1,14 @@
 import { useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { ArrowLeft, Download, RefreshCw } from "lucide-react";
+import { AgentSettings } from "./AgentSettings";
 import { OS_LABEL, type DashboardState, type ToggleKey, type UpdateInfo, type UpdateProgress } from "./types";
 
 const TOGGLES: { key: ToggleKey; label: string; help: string }[] = [
   {
     key: "sync_clipboard",
     label: "Share the clipboard",
-    help: "Copied text, images and files follow the pointer.",
+    help: "Copied text, images, files and folders follow the pointer.",
   },
   {
     key: "auto_connect",
@@ -144,6 +145,8 @@ export function Settings({
             </label>
           ))}
         </section>
+
+        <AgentSettings state={state} onState={onState} />
 
         <section className="group">
           <div className="setting">

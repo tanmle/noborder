@@ -126,17 +126,16 @@ impl InputRouter {
         }
 
         let active = self.active;
+        // The mouse covers the same distance on every screen, whatever its density.
+        let speed = layout.motion_scale(self.self_id, active);
+        let (dx, dy) = (dx * speed, dy * speed);
         let Some(node) = layout.node(active) else {
             // Peer vanished from the layout: fail safe and go home.
             self.active = self.self_id;
             self.last_switch_ms = Some(now_ms);
             let (cx, cy) = layout
                 .node(self.self_id)
-                .map(|n| {
-                    let (a, b, c, d) = n.bounds();
-                    ((a + c) / 2.0 - n.offset_x, (b + d) / 2.0 - n.offset_y)
-                })
-                .unwrap_or((0.0, 0.0));
+                .map_or((0.0, 0.0), |n| n.primary_center());
             return RouteAction::Return {
                 from: active,
                 x: cx,
@@ -176,9 +175,7 @@ impl InputRouter {
             }
         }
 
-        let (min_x, min_y, max_x, max_y) = node.bounds();
-        let nx = (node.offset_x + rx + dx).clamp(min_x, max_x - 1.0) - node.offset_x;
-        let ny = (node.offset_y + ry + dy).clamp(min_y, max_y - 1.0) - node.offset_y;
+        let (nx, ny) = node.clamp(rx + dx, ry + dy);
         if nx == rx && ny == ry {
             return RouteAction::None;
         }

@@ -645,6 +645,8 @@ impl NetNode {
             let Ok(mut send) = conn_w.open_uni().await else {
                 return;
             };
+            // Ahead of files and clipboards (priority 0) whenever both are waiting.
+            let _ = send.set_priority(1);
             while let Some(pkt) = ctrl_rx.recv().await {
                 if write_frame(&mut send, &pkt).await.is_err() {
                     break;

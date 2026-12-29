@@ -2,6 +2,9 @@
 //! coordinator asks for the clipboard only when control moves between machines.
 
 mod files;
+#[cfg_attr(target_os = "windows", path = "rich_windows.rs")]
+#[cfg_attr(target_os = "macos", path = "rich_macos.rs")]
+mod rich;
 
 use std::io::Cursor;
 use std::path::PathBuf;
@@ -9,18 +12,36 @@ use std::path::PathBuf;
 use anyhow::{anyhow, bail, Result};
 use arboard::{Clipboard, ImageData};
 
-pub use files::{FileReceiver, FileTransferProgress, OutgoingFile, FILE_CHUNK_SIZE};
+pub use files::{ClipboardBatch, FileReceiver, FileTransferProgress, OutgoingFile, FILE_CHUNK_SIZE};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ClipboardContent {
-    Text(String),
+    Text(RichText),
     Image {
         width: u32,
         height: u32,
         rgba: Vec<u8>,
     },
+    /// Files and folders.
     Files(Vec<PathBuf>),
 }
+
+/// Copied text, with the formatted versions the app offered next to it.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RichText {
+    pub text: String,
+    pub html: Option<String>,
+    pub rtf: Option<Vec<u8>>,
+}
+
+impl From<&str> for RichText {
+    fn from(text: &str) -> Self {
+        Self { text: text.into(), ..Default::default() }
+    }
+}
+
+/// Formatting larger than this is left behind; the plain text still goes along.
+const MAX_FORMATTED_BYTES: usize = 8 * 1024 * 1024;
 
 /// A number the OS bumps whenever the clipboard changes. Comparing it is free,
 /// unlike reading the clipboard, which can mean copying a whole image.
@@ -43,7 +64,14 @@ pub fn read() -> Option<ClipboardContent> {
     }
     if let Ok(text) = clipboard.get_text() {
         if !text.is_empty() {
-            return Some(ClipboardContent::Text(text));
+            // Let go of the clipboard first: only one owner can have it open.
+            drop(clipboard);
+            let (html, rtf) = rich::read();
+            return Some(ClipboardContent::Text(RichText {
+                text,
+                html: html.filter(|h| !h.is_empty() && h.len() <= MAX_FORMATTED_BYTES),
+                rtf: rtf.filter(|r| !r.is_empty() && r.len() <= MAX_FORMATTED_BYTES),
+            }));
         }
     }
     let image = clipboard.get_image().ok()?;
@@ -55,9 +83,14 @@ pub fn read() -> Option<ClipboardContent> {
 }
 
 pub fn write(content: ClipboardContent) -> Result<()> {
+    if let ClipboardContent::Text(rich) = &content {
+        if rich.html.is_some() || rich.rtf.is_some() {
+            return rich::write(rich);
+        }
+    }
     let mut clipboard = Clipboard::new()?;
     match content {
-        ClipboardContent::Text(text) => clipboard.set_text(text)?,
+        ClipboardContent::Text(rich) => clipboard.set_text(rich.text)?,
         ClipboardContent::Image { width, height, rgba } => clipboard.set_image(ImageData {
             width: width as usize,
             height: height as usize,
@@ -122,6 +155,26 @@ mod tests {
         let png = encode_png(width, height, &rgba).unwrap();
         assert!(png.len() < rgba.len() / 20, "{} of {}", png.len(), rgba.len());
         assert_eq!(decode_png(&png).unwrap(), ClipboardContent::Image { width, height, rgba });
+    }
+
+    #[test]
+    #[ignore = "replaces what is on the real clipboard"]
+    fn formatted_text_survives_the_real_clipboard() {
+        let before = read();
+        let copied = RichText {
+            text: "Đậm và thường".into(),
+            html: Some("<b>Đậm</b> và thường".into()),
+            rtf: Some(br"{\rtf1 {\b bold} plain}".to_vec()),
+        };
+        let written = write(ClipboardContent::Text(copied.clone()));
+        let after = read();
+        if let Some(before) = before {
+            write(before).unwrap();
+        }
+        written.unwrap();
+        let Some(ClipboardContent::Text(after)) = after else { panic!("{after:?}") };
+        assert_eq!((&after.text, &after.rtf), (&copied.text, &copied.rtf));
+        assert!(after.html.unwrap().contains("<b>Đậm</b> và thường"));
     }
 
     #[test]

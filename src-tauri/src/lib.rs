@@ -1,5 +1,7 @@
+mod agent;
 mod autostart;
 mod coordinator;
+mod mcp;
 mod platform;
 mod updater;
 
@@ -20,6 +22,9 @@ use tauri::{
 use uuid::Uuid;
 
 const MAIN_WINDOW: &str = "main";
+const AGENT_WINDOW: &str = "agent";
+/// Next to the UDP port the machines talk to each other on.
+const AGENT_PORT: u16 = DEFAULT_PORT + 1;
 /// Strangers on the network must not be able to keep popping the window open.
 const PAIR_WINDOW_COOLDOWN: Duration = Duration::from_secs(30);
 
@@ -116,8 +121,30 @@ fn set_device_alias(
 }
 
 #[tauri::command]
-fn update_settings(state: State<'_, AppState>, settings: AppSettings) -> DashboardStateDto {
+async fn update_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<DashboardStateDto, String> {
     state.coord.update_settings(settings);
+    state.coord.apply_agent_server().await;
+    Ok(state.coord.snapshot())
+}
+
+#[tauri::command]
+fn set_agent_allowed(
+    state: State<'_, AppState>,
+    peer_id: String,
+    allowed: bool,
+) -> Result<DashboardStateDto, String> {
+    state.coord.set_agent_allowed(self::peer_id(&peer_id)?, allowed);
+    Ok(state.coord.snapshot())
+}
+
+#[tauri::command]
+fn stop_agents(state: State<'_, AppState>) {
+    state.coord.stop_agents();
+}
+
+#[tauri::command]
+fn dismiss_notice(state: State<'_, AppState>) -> DashboardStateDto {
+    state.coord.dismiss_notice();
     state.coord.snapshot()
 }
 
@@ -208,6 +235,42 @@ fn create_main_window(app: &AppHandle, focused: bool) {
     });
 }
 
+/// A small sign on top of everything, with a Stop button, for as long as an AI
+/// agent is using this machine. It never takes the keyboard.
+fn show_agent_sign(app: &AppHandle, agent: Option<String>) {
+    const WIDTH: f64 = 380.0;
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        let Some(name) = agent else {
+            if let Some(win) = app.get_webview_window(AGENT_WINDOW) {
+                let _ = win.close();
+            }
+            return;
+        };
+        let left = app.primary_monitor().ok().flatten().map_or(0.0, |monitor| {
+            let area = monitor.position().to_logical::<f64>(monitor.scale_factor());
+            let size = monitor.size().to_logical::<f64>(monitor.scale_factor());
+            area.x + (size.width - WIDTH) / 2.0
+        });
+        let name = serde_json::to_string(&name).unwrap_or_else(|_| "null".into());
+        let built = WebviewWindowBuilder::new(&app, AGENT_WINDOW, tauri::WebviewUrl::default())
+            .title("NoBorder agent")
+            .inner_size(WIDTH, 40.0)
+            .position(left, 0.0)
+            .resizable(false)
+            .decorations(false)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .focused(false)
+            .focusable(false)
+            .initialization_script(format!("window.__NOBORDER_AGENT__ = {name};"))
+            .build();
+        if let Err(e) = built {
+            tracing::warn!("Could not show that an agent is active: {}", e);
+        }
+    });
+}
+
 fn start_coordinator(app: &AppHandle) -> anyhow::Result<Arc<Coordinator>> {
     // NOBORDER_DATA_DIR runs a second, separate instance (development, tests).
     let data_dir = std::env::var_os("NOBORDER_DATA_DIR").map(PathBuf::from);
@@ -232,6 +295,10 @@ fn start_coordinator(app: &AppHandle) -> anyhow::Result<Arc<Coordinator>> {
             show_pair_request(&ui, &pair_window_opened);
             return;
         }
+        if let UiEvent::AgentActive(agent) = event {
+            show_agent_sign(&ui, agent);
+            return;
+        }
         // Nobody to tell while we sit in the tray.
         if ui.get_webview_window(MAIN_WINDOW).is_none() {
             return;
@@ -242,7 +309,7 @@ fn start_coordinator(app: &AppHandle) -> anyhow::Result<Arc<Coordinator>> {
                     let _ = ui.emit("noborder://state", state.coord.snapshot());
                 }
             }
-            UiEvent::PairRequest => {}
+            UiEvent::PairRequest | UiEvent::AgentActive(_) => {}
             UiEvent::FileProgress(progress) => {
                 let _ = ui.emit("noborder://file-progress", progress);
             }
@@ -255,6 +322,7 @@ fn start_coordinator(app: &AppHandle) -> anyhow::Result<Arc<Coordinator>> {
         clipboard_dir,
         port: DEFAULT_PORT,
         discovery: true,
+        agent_port: AGENT_PORT,
         platform: Arc::new(OsPlatform),
         on_ui_event,
     }))
@@ -316,6 +384,9 @@ pub fn run() {
             arrange_layout,
             set_device_alias,
             update_settings,
+            set_agent_allowed,
+            stop_agents,
+            dismiss_notice,
             regenerate_pin,
             send_file_to_peer,
             check_for_updates,
@@ -347,6 +418,7 @@ pub fn run() {
             tauri::RunEvent::ExitRequested { api, code: None, .. } => api.prevent_exit(),
             tauri::RunEvent::Exit => {
                 noborder_input::stop_capture();
+                noborder_input::unpark_cursor();
                 noborder_input::release_all_modifiers();
                 let coord = Arc::clone(&app.state::<AppState>().coord);
                 tauri::async_runtime::block_on(coord.shutdown());

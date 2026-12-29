@@ -11,9 +11,18 @@ use tokio::sync::mpsc;
 mod windows;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(any(target_os = "macos", test))]
+mod bmp;
 mod pointer;
 
 static INJECTED: Mutex<pointer::InjectedPointer> = Mutex::new(pointer::InjectedPointer::new());
+
+/// One display's pixels, RGBA.
+pub struct Screenshot {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
 
 pub const NOBORDER_EVENT_TAG: usize = 0x4E4F_424F;
 
@@ -55,6 +64,7 @@ pub fn get_displays() -> Vec<DisplayInfo> {
         width: 1920.0,
         height: 1080.0,
         scale_factor: 1.0,
+        diagonal_mm: 0.0,
         is_primary: true,
     }];
 }
@@ -116,6 +126,47 @@ pub fn inject_mouse_move_abs(x: f32, y: f32) {
 pub fn park_cursor() {
     #[cfg(target_os = "windows")]
     windows::park_cursor();
+    #[cfg(target_os = "macos")]
+    macos::park_cursor();
+}
+
+/// Lets the local mouse move the local cursor again.
+pub fn unpark_cursor() {
+    #[cfg(target_os = "macos")]
+    macos::unpark_cursor();
+}
+
+pub fn cursor_position() -> Option<(f32, f32)> {
+    #[cfg(target_os = "windows")]
+    return windows::cursor_position();
+    #[cfg(target_os = "macos")]
+    return macos::cursor_position();
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    return None;
+}
+
+/// Pictures the display at `index` in [`get_displays`], scaled to `width` x `height`.
+pub fn capture_display(index: usize, width: u32, height: u32) -> Result<Screenshot> {
+    #[cfg(target_os = "windows")]
+    return windows::capture_display(index, width, height);
+    #[cfg(target_os = "macos")]
+    return macos::capture_display(index, width, height);
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (index, width, height);
+        anyhow::bail!("Screenshots are not supported on this system")
+    }
+}
+
+/// Types text as it is, whatever the keyboard layout. Keep `text` short and
+/// free of line breaks and tabs, which are keys.
+pub fn inject_text(text: &str) {
+    #[cfg(target_os = "windows")]
+    windows::inject_text(text);
+    #[cfg(target_os = "macos")]
+    macos::inject_text(text);
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    let _ = text;
 }
 
 /// Sends `()` on `tx` whenever monitors are added, removed, resized or moved.

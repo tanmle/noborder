@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
@@ -12,6 +12,11 @@ use uuid::Uuid;
 pub const FILE_CHUNK_SIZE: usize = 256 * 1024;
 /// Report progress about this often, not once per chunk.
 const PROGRESS_STEP: u64 = 2 * 1024 * 1024;
+/// Copied files travel with the pointer up to these limits.
+const MAX_BATCH_FILES: usize = 5000;
+const MAX_BATCH_BYTES: u64 = 500 * 1024 * 1024;
+/// Received clipboards kept on disk: an older one may still be being pasted.
+const BATCHES_KEPT: usize = 3;
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct FileTransferProgress {
@@ -54,16 +59,22 @@ impl OutgoingFile {
         })
     }
 
-    pub fn transfer_id(&self) -> Uuid {
-        self.transfer_id
-    }
-
-    pub fn offer(&self, for_clipboard: bool) -> ControlPacket {
+    pub fn offer(&self) -> ControlPacket {
         ControlPacket::FileOffer {
             transfer_id: self.transfer_id,
             filename: self.filename.clone(),
             size: self.size,
-            for_clipboard,
+            clipboard_batch: None,
+        }
+    }
+
+    /// Offers it as `path` inside a clipboard batch.
+    pub fn offer_in_batch(&self, batch: Uuid, path: String) -> ControlPacket {
+        ControlPacket::FileOffer {
+            transfer_id: self.transfer_id,
+            filename: path,
+            size: self.size,
+            clipboard_batch: Some(batch),
         }
     }
 
@@ -111,6 +122,110 @@ impl OutgoingFile {
     }
 }
 
+/// Everything behind a copied set of files and folders.
+#[derive(Debug, Default, PartialEq)]
+pub struct ClipboardBatch {
+    /// Top-level names, unique even if the originals came from different folders.
+    pub roots: Vec<String>,
+    pub folders: Vec<String>,
+    /// Where each file is, and its `/`-separated path inside the batch.
+    pub files: Vec<(PathBuf, String)>,
+}
+
+impl ClipboardBatch {
+    /// Fails, with a reason to show the user, when it is too much to bring along.
+    pub fn collect(paths: &[PathBuf]) -> Result<Self, String> {
+        let mut batch = Self::default();
+        let mut bytes = 0;
+        let mut waiting = Vec::new();
+        for path in paths {
+            let name = file_name(path, "file");
+            let root = unused_name(&name, |n| batch.roots.iter().any(|r| r.eq_ignore_ascii_case(n)));
+            batch.roots.push(root.clone());
+            waiting.push((path.clone(), root, true));
+        }
+        while let Some((path, inside, is_root)) = waiting.pop() {
+            let unreadable = |e: io::Error| format!("{} could not be read: {e}", path.display());
+            // Links inside a folder are left out: they can point anywhere, or in circles.
+            let metadata = if is_root { path.metadata() } else { path.symlink_metadata() };
+            let metadata = metadata.map_err(unreadable)?;
+            if metadata.is_dir() {
+                for entry in std::fs::read_dir(&path).map_err(unreadable)? {
+                    let entry = entry.map_err(unreadable)?;
+                    let Ok(name) = entry.file_name().into_string() else { continue };
+                    waiting.push((entry.path(), format!("{inside}/{name}"), false));
+                }
+                batch.folders.push(inside);
+            } else if metadata.is_file() {
+                bytes += metadata.len();
+                batch.files.push((path, inside));
+            }
+            if bytes > MAX_BATCH_BYTES {
+                return Err(format!(
+                    "The copied files are larger than {} MB, so they stayed behind. Drop them on the device in NoBorder instead",
+                    MAX_BATCH_BYTES / 1024 / 1024
+                ));
+            }
+            if batch.files.len() + batch.folders.len() > MAX_BATCH_FILES {
+                return Err(format!("More than {MAX_BATCH_FILES} files were copied, so they stayed behind"));
+            }
+        }
+        Ok(batch)
+    }
+}
+
+/// A path from another machine, or `None` if it could leave its folder or
+/// mean something special to this system.
+fn safe_relative(path: &str) -> Option<PathBuf> {
+    let mut safe = PathBuf::new();
+    for part in path.split('/') {
+        if part.is_empty() || part == "." || part == ".." || part.contains(['\\', '\0']) {
+            return None;
+        }
+        safe.push(local_name(part));
+    }
+    Some(safe)
+}
+
+/// macOS allows names that Windows does not.
+#[cfg(target_os = "windows")]
+fn local_name(name: &str) -> String {
+    let name: String = name
+        .chars()
+        .map(|c| if c.is_control() || r#"<>:"|?*"#.contains(c) { '_' } else { c })
+        .collect();
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    let stem = trimmed.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
+    let numbered = |prefix: &str| {
+        stem.strip_prefix(prefix).is_some_and(|n| n.chars().count() == 1 && !n.starts_with('0'))
+    };
+    let is_device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT");
+    if trimmed.is_empty() || is_device {
+        return format!("_{trimmed}");
+    }
+    trimmed.to_string()
+}
+
+#[cfg(not(target_os = "windows"))]
+fn local_name(name: &str) -> String {
+    name.to_string()
+}
+
+struct Batch {
+    from: PeerId,
+    bytes: u64,
+    offered: usize,
+    finished: u32,
+}
+
+#[derive(Default)]
+struct Batches {
+    open: HashMap<Uuid, Batch>,
+    done: VecDeque<Uuid>,
+    /// Replaced by a newer copy. Packets of theirs may still be on the way.
+    dropped: VecDeque<Uuid>,
+}
+
 struct Incoming {
     from: PeerId,
     filename: String,
@@ -120,7 +235,8 @@ struct Incoming {
     hasher: Sha256,
     file: File,
     part_path: PathBuf,
-    for_clipboard: bool,
+    /// Which clipboard batch it belongs to, and where it goes in there.
+    batch: Option<(Uuid, PathBuf)>,
 }
 
 /// Writes incoming files straight to disk, then verifies and renames them.
@@ -129,7 +245,7 @@ pub struct FileReceiver {
     /// Files received as someone's clipboard, kept apart from real downloads.
     clipboard_dir: PathBuf,
     incoming: Mutex<HashMap<Uuid, Incoming>>,
-    clipboard_files: Mutex<HashMap<Uuid, PathBuf>>,
+    batches: Mutex<Batches>,
 }
 
 impl FileReceiver {
@@ -141,7 +257,7 @@ impl FileReceiver {
             download_dir,
             clipboard_dir,
             incoming: Mutex::new(HashMap::new()),
-            clipboard_files: Mutex::new(HashMap::new()),
+            batches: Mutex::new(Batches::default()),
         }
     }
 
@@ -151,9 +267,29 @@ impl FileReceiver {
         transfer_id: Uuid,
         filename: &str,
         size: u64,
-        for_clipboard: bool,
+        clipboard_batch: Option<Uuid>,
     ) -> io::Result<()> {
-        let dir = self.target_dir(transfer_id, for_clipboard);
+        let refuse = |why: &str| Err(io::Error::new(io::ErrorKind::InvalidInput, why.to_string()));
+        let (dir, batch) = match clipboard_batch {
+            None => (self.download_dir.clone(), None),
+            Some(id) => {
+                if self.batches.lock().dropped.contains(&id) {
+                    return refuse("Replaced by a newer copy");
+                }
+                let Some(path) = safe_relative(filename) else {
+                    return refuse("Unsafe file name");
+                };
+                self.discard_batches(|other, batch| *other != id && batch.from == from);
+                let mut batches = self.batches.lock();
+                let batch = batches.open.entry(id).or_insert(Batch { from, bytes: 0, offered: 0, finished: 0 });
+                batch.bytes = batch.bytes.saturating_add(size);
+                batch.offered += 1;
+                if batch.from != from || batch.bytes > MAX_BATCH_BYTES || batch.offered > MAX_BATCH_FILES {
+                    return refuse("Too much for a clipboard");
+                }
+                (self.batch_dir(id), Some((id, path)))
+            }
+        };
         std::fs::create_dir_all(&dir)?;
         let part_path = dir.join(format!("{transfer_id}.part"));
         let file = File::create(&part_path)?;
@@ -169,7 +305,7 @@ impl FileReceiver {
                 hasher: Sha256::new(),
                 file,
                 part_path,
-                for_clipboard,
+                batch,
             },
         );
         Ok(())
@@ -190,7 +326,7 @@ impl FileReceiver {
         }
         entry.hasher.update(data);
         entry.received += data.len() as u64;
-        if entry.for_clipboard || entry.received - entry.reported < PROGRESS_STEP {
+        if entry.batch.is_some() || entry.received - entry.reported < PROGRESS_STEP {
             return None;
         }
         entry.reported = entry.received;
@@ -203,16 +339,30 @@ impl FileReceiver {
         if actual != sha256 || entry.received != entry.size {
             return Some(entry.fail(transfer_id, "File arrived damaged".into()));
         }
-        let dir = self.target_dir(transfer_id, entry.for_clipboard);
-        let target = unused_path(&dir, &entry.filename);
         let mut progress = entry.progress(transfer_id);
         progress.completed = true;
         drop(entry.file);
-        match std::fs::rename(&entry.part_path, &target) {
-            Ok(()) => {
+        let moved = match &entry.batch {
+            None => {
+                let target = unused_path(&self.download_dir, &entry.filename);
+                std::fs::rename(&entry.part_path, &target).map(|()| target)
+            }
+            Some((id, path)) => {
+                let target = self.batch_dir(*id).join(path);
+                target
+                    .parent()
+                    .map_or(Ok(()), std::fs::create_dir_all)
+                    .and_then(|()| std::fs::rename(&entry.part_path, &target))
+                    .map(|()| target)
+            }
+        };
+        match moved {
+            Ok(target) => {
                 progress.saved_path = Some(target.to_string_lossy().into_owned());
-                if entry.for_clipboard {
-                    self.clipboard_files.lock().insert(transfer_id, target);
+                if let Some((id, _)) = &entry.batch {
+                    if let Some(batch) = self.batches.lock().open.get_mut(id) {
+                        batch.finished += 1;
+                    }
                 }
             }
             Err(e) => {
@@ -223,14 +373,72 @@ impl FileReceiver {
         Some(progress)
     }
 
-    /// Paths of finished clipboard transfers, in the order asked for.
-    pub fn take_clipboard_files(&self, transfer_ids: &[Uuid]) -> Vec<PathBuf> {
-        let mut files = self.clipboard_files.lock();
-        transfer_ids.iter().filter_map(|id| files.remove(id)).collect()
+    /// Closes a clipboard batch and returns what to put on the clipboard, or
+    /// `None` if any part of it is missing: half a folder is worse than none.
+    pub fn finish_batch(
+        &self,
+        from: PeerId,
+        id: Uuid,
+        roots: &[String],
+        folders: &[String],
+        file_count: u32,
+    ) -> Option<Vec<PathBuf>> {
+        let batch = self.batches.lock().open.remove(&id);
+        // A batch of empty folders has no files to open it.
+        let batch = batch.unwrap_or(Batch { from, bytes: 0, offered: 0, finished: 0 });
+        let dir = self.batch_dir(id);
+        let result = (|| {
+            if batch.from != from || batch.finished != file_count || folders.len() > MAX_BATCH_FILES {
+                return None;
+            }
+            for folder in folders {
+                std::fs::create_dir_all(dir.join(safe_relative(folder)?)).ok()?;
+            }
+            let paths: Vec<PathBuf> =
+                roots.iter().map(|root| Some(dir.join(safe_relative(root)?))).collect::<Option<_>>()?;
+            (!paths.is_empty() && paths.iter().all(|p| p.exists())).then_some(paths)
+        })();
+        if result.is_none() {
+            warn!("Copied files arrived incomplete");
+            let _ = std::fs::remove_dir_all(&dir);
+            return None;
+        }
+        let mut batches = self.batches.lock();
+        batches.done.push_back(id);
+        while batches.done.len() > BATCHES_KEPT {
+            if let Some(old) = batches.done.pop_front() {
+                let _ = std::fs::remove_dir_all(self.batch_dir(old));
+            }
+        }
+        result
+    }
+
+    /// Forgets unfinished batches, with whatever part of them had arrived.
+    fn discard_batches(&self, which: impl Fn(&Uuid, &Batch) -> bool) {
+        let ids: Vec<Uuid> = {
+            let mut batches = self.batches.lock();
+            let ids: Vec<Uuid> = batches.open.iter().filter(|(id, b)| which(id, b)).map(|(id, _)| *id).collect();
+            batches.open.retain(|id, batch| !which(id, batch));
+            batches.dropped.extend(&ids);
+            let excess = batches.dropped.len().saturating_sub(64);
+            batches.dropped.drain(..excess);
+            ids
+        };
+        if ids.is_empty() {
+            return;
+        }
+        // Closes their files, which Windows needs before it can delete them.
+        self.incoming
+            .lock()
+            .retain(|_, entry| !entry.batch.as_ref().is_some_and(|(id, _)| ids.contains(id)));
+        for id in ids {
+            let _ = std::fs::remove_dir_all(self.batch_dir(id));
+        }
     }
 
     /// Drops half-received files from a peer that went away.
     pub fn abort_from(&self, peer: PeerId) -> Vec<FileTransferProgress> {
+        self.discard_batches(|_, batch| batch.from == peer);
         let mut incoming = self.incoming.lock();
         let ids: Vec<Uuid> = incoming
             .iter()
@@ -242,13 +450,8 @@ impl FileReceiver {
             .collect()
     }
 
-    fn target_dir(&self, transfer_id: Uuid, for_clipboard: bool) -> PathBuf {
-        if for_clipboard {
-            // One folder per file, so a pasted file keeps its original name.
-            self.clipboard_dir.join(transfer_id.to_string())
-        } else {
-            self.download_dir.clone()
-        }
+    fn batch_dir(&self, batch: Uuid) -> PathBuf {
+        self.clipboard_dir.join(batch.to_string())
     }
 }
 
@@ -260,7 +463,7 @@ impl Incoming {
             total_bytes: self.size,
             transferred_bytes: self.received,
             incoming: true,
-            for_clipboard: self.for_clipboard,
+            for_clipboard: self.batch.is_some(),
             completed: false,
             saved_path: None,
             error: None,
@@ -285,19 +488,22 @@ fn file_name(path: &Path, fallback: &str) -> String {
         .to_string()
 }
 
-/// `name`, or `name (1)`, `name (2)`... so nothing already there is overwritten.
 fn unused_path(dir: &Path, name: &str) -> PathBuf {
-    let candidate = dir.join(name);
-    if !candidate.exists() {
-        return candidate;
+    dir.join(unused_name(name, |candidate| dir.join(candidate).exists()))
+}
+
+/// `name`, or `name (1)`, `name (2)`... so nothing already there is overwritten.
+fn unused_name(name: &str, is_used: impl Fn(&str) -> bool) -> String {
+    if !is_used(name) {
+        return name.to_string();
     }
     let (stem, extension) = match name.rsplit_once('.') {
         Some((stem, extension)) if !stem.is_empty() => (stem, format!(".{extension}")),
         _ => (name, String::new()),
     };
     (1..)
-        .map(|n| dir.join(format!("{stem} ({n}){extension}")))
-        .find(|path| !path.exists())
+        .map(|n| format!("{stem} ({n}){extension}"))
+        .find(|candidate| !is_used(candidate))
         .expect("an unused file name exists")
 }
 
@@ -326,12 +532,16 @@ mod tests {
         }
 
         /// Sends `path` through the receiver, optionally corrupting the data on the way.
-        fn transfer(&self, path: &Path, for_clipboard: bool, corrupt: bool) -> FileTransferProgress {
+        fn transfer(&self, path: &Path, batch: Option<(Uuid, &str)>, corrupt: bool) -> FileTransferProgress {
             let mut outgoing = OutgoingFile::open(path).unwrap();
-            let ControlPacket::FileOffer { transfer_id, filename, size, .. } = outgoing.offer(for_clipboard) else {
+            let offer = match batch {
+                Some((id, inside)) => outgoing.offer_in_batch(id, inside.into()),
+                None => outgoing.offer(),
+            };
+            let ControlPacket::FileOffer { transfer_id, filename, size, clipboard_batch } = offer else {
                 unreachable!()
             };
-            self.receiver.offer(self.peer, transfer_id, &filename, size, for_clipboard).unwrap();
+            self.receiver.offer(self.peer, transfer_id, &filename, size, clipboard_batch).unwrap();
             let mut last = None;
             while let Some(packet) = outgoing.next_packet().unwrap() {
                 match packet {
@@ -372,7 +582,7 @@ mod tests {
     fn multi_chunk_file_arrives_intact() {
         let fx = Fixture::new();
         let data = content(FILE_CHUNK_SIZE * 2 + 12345);
-        let done = fx.transfer(&fx.source("video.bin", &data), false, false);
+        let done = fx.transfer(&fx.source("video.bin", &data), None, false);
         assert!(done.completed && done.error.is_none());
         assert_eq!(done.transferred_bytes, data.len() as u64);
         assert_eq!(std::fs::read(done.saved_path.unwrap()).unwrap(), data);
@@ -382,14 +592,14 @@ mod tests {
     #[test]
     fn empty_file_arrives() {
         let fx = Fixture::new();
-        let done = fx.transfer(&fx.source("empty.txt", b""), false, false);
+        let done = fx.transfer(&fx.source("empty.txt", b""), None, false);
         assert_eq!(std::fs::read(done.saved_path.unwrap()).unwrap(), b"");
     }
 
     #[test]
     fn damaged_file_is_discarded() {
         let fx = Fixture::new();
-        let done = fx.transfer(&fx.source("doc.txt", &content(5000)), false, true);
+        let done = fx.transfer(&fx.source("doc.txt", &content(5000)), None, true);
         assert!(done.completed && done.saved_path.is_none());
         assert_eq!(done.error.as_deref(), Some("File arrived damaged"));
         assert!(fx.downloads().is_empty());
@@ -400,7 +610,7 @@ mod tests {
         let fx = Fixture::new();
         let source = fx.source("notes.tar.gz", b"new");
         for _ in 0..3 {
-            fx.transfer(&source, false, false);
+            fx.transfer(&source, None, false);
         }
         assert_eq!(fx.downloads(), ["notes.tar (1).gz", "notes.tar (2).gz", "notes.tar.gz"]);
     }
@@ -409,7 +619,7 @@ mod tests {
     fn sender_cannot_choose_where_the_file_lands() {
         let fx = Fixture::new();
         let id = Uuid::new_v4();
-        fx.receiver.offer(fx.peer, id, "../../outside/evil.txt", 2, false).unwrap();
+        fx.receiver.offer(fx.peer, id, "../../outside/evil.txt", 2, None).unwrap();
         fx.receiver.chunk(id, b"hi");
         let done = fx.receiver.end(id, Sha256::digest(b"hi").into()).unwrap();
         assert_eq!(PathBuf::from(done.saved_path.unwrap()), fx.root.join("downloads").join("evil.txt"));
@@ -419,30 +629,99 @@ mod tests {
     fn sender_cannot_send_more_than_it_announced() {
         let fx = Fixture::new();
         let id = Uuid::new_v4();
-        fx.receiver.offer(fx.peer, id, "small.txt", 2, false).unwrap();
+        fx.receiver.offer(fx.peer, id, "small.txt", 2, None).unwrap();
         let failed = fx.receiver.chunk(id, b"way too much").unwrap();
         assert!(failed.error.is_some());
         assert!(fx.downloads().is_empty());
     }
 
+    /// Copies `paths` on one side and returns what lands on the other's clipboard.
+    fn copy_across(fx: &Fixture, paths: &[PathBuf]) -> Option<Vec<PathBuf>> {
+        let (id, batch) = (Uuid::new_v4(), ClipboardBatch::collect(paths).unwrap());
+        for (path, inside) in &batch.files {
+            fx.transfer(path, Some((id, inside)), false);
+        }
+        fx.receiver.finish_batch(fx.peer, id, &batch.roots, &batch.folders, batch.files.len() as u32)
+    }
+
     #[test]
-    fn clipboard_files_keep_their_names_and_stay_out_of_downloads() {
+    fn copied_folders_arrive_whole_and_stay_out_of_downloads() {
+        let fx = Fixture::new();
+        let album = fx.root.join("src").join("Ảnh 2026");
+        std::fs::create_dir_all(album.join("raw")).unwrap();
+        std::fs::create_dir_all(album.join("empty")).unwrap();
+        std::fs::write(album.join("cover.png"), b"cover").unwrap();
+        std::fs::write(album.join("raw").join("1.dng"), content(300_000)).unwrap();
+        // Same name, copied from another folder.
+        let other = fx.root.join("src").join("more").join("Ảnh 2026");
+        std::fs::create_dir_all(&other).unwrap();
+
+        let landed = copy_across(&fx, &[album, other]).unwrap();
+        let names: Vec<_> = landed.iter().map(|p| p.file_name().unwrap().to_str().unwrap()).collect();
+        assert_eq!(names, ["Ảnh 2026", "Ảnh 2026 (1)"]);
+        assert_eq!(std::fs::read(landed[0].join("cover.png")).unwrap(), b"cover");
+        assert_eq!(std::fs::read(landed[0].join("raw").join("1.dng")).unwrap(), content(300_000));
+        assert!(landed[0].join("empty").is_dir() && landed[1].is_dir());
+        assert!(landed[0].starts_with(fx.root.join("clipboard")));
+        assert!(!fx.root.join("downloads").exists());
+    }
+
+    #[test]
+    fn only_the_latest_clipboards_stay_on_disk() {
         let fx = Fixture::new();
         let source = fx.source("photo.png", b"pixels");
-        let first = fx.transfer(&source, true, false);
-        let second = fx.transfer(&source, true, false);
-        let files = fx.receiver.take_clipboard_files(&[first.transfer_id, second.transfer_id]);
-        assert_eq!(files.len(), 2);
-        assert!(files.iter().all(|f| f.file_name().unwrap() == "photo.png" && f.starts_with(fx.root.join("clipboard"))));
-        assert!(!fx.root.join("downloads").exists());
-        assert!(fx.receiver.take_clipboard_files(&[first.transfer_id]).is_empty());
+        let landed: Vec<_> = (0..5).map(|_| copy_across(&fx, &[source.clone()]).unwrap().remove(0)).collect();
+        let kept: Vec<_> = landed.iter().map(|p| p.exists()).collect();
+        assert_eq!(kept, [false, false, true, true, true]);
+    }
+
+    #[test]
+    fn an_incomplete_batch_is_never_offered_for_pasting() {
+        let fx = Fixture::new();
+        let source = fx.source("photo.png", b"pixels");
+        let roots = ["photo.png".to_string()];
+        let damaged = Uuid::new_v4();
+        fx.transfer(&source, Some((damaged, "photo.png")), true);
+        assert_eq!(fx.receiver.finish_batch(fx.peer, damaged, &roots, &[], 1), None);
+
+        // A newer copy takes the place of one that was still on its way.
+        let (old, new) = (Uuid::new_v4(), Uuid::new_v4());
+        fx.receiver.offer(fx.peer, Uuid::new_v4(), "photo.png", 6, Some(old)).unwrap();
+        fx.transfer(&source, Some((new, "photo.png")), false);
+        assert!(fx.receiver.offer(fx.peer, Uuid::new_v4(), "late.png", 6, Some(old)).is_err());
+        assert_eq!(fx.receiver.finish_batch(fx.peer, old, &roots, &[], 1), None);
+        assert!(fx.receiver.finish_batch(fx.peer, new, &roots, &[], 1).is_some());
+        assert_eq!(std::fs::read_dir(fx.root.join("clipboard")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn a_batch_cannot_reach_outside_its_folder() {
+        let fx = Fixture::new();
+        for path in ["../evil", "a/../../evil", "/etc/evil", "a//b", "..\\evil", "", "."] {
+            let offered = fx.receiver.offer(fx.peer, Uuid::new_v4(), path, 1, Some(Uuid::new_v4()));
+            assert!(offered.is_err(), "{path}");
+            let named = [path.to_string()];
+            assert_eq!(fx.receiver.finish_batch(fx.peer, Uuid::new_v4(), &named, &named, 0), None, "{path}");
+        }
+        let too_big = fx.receiver.offer(fx.peer, Uuid::new_v4(), "a", MAX_BATCH_BYTES + 1, Some(Uuid::new_v4()));
+        assert!(too_big.is_err());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn names_windows_cannot_store_are_adapted() {
+        for (name, stored) in
+            [("a:b?.txt", "a_b_.txt"), ("nul.txt", "_nul.txt"), ("COM1", "_COM1"), ("dots..", "dots"), ("common", "common")]
+        {
+            assert_eq!(local_name(name), stored);
+        }
     }
 
     #[test]
     fn half_received_files_are_removed_when_the_peer_leaves() {
         let fx = Fixture::new();
         let id = Uuid::new_v4();
-        fx.receiver.offer(fx.peer, id, "big.iso", 1_000_000, false).unwrap();
+        fx.receiver.offer(fx.peer, id, "big.iso", 1_000_000, None).unwrap();
         fx.receiver.chunk(id, &content(1000));
         assert_eq!(fx.downloads().len(), 1);
         let aborted = fx.receiver.abort_from(fx.peer);

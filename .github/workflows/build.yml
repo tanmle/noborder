@@ -17,6 +17,9 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - run: cargo test -p noborder-core
+      # Loopback on a shared runner: watch it for changes, not as an absolute.
+      - name: Measure input latency
+        run: cargo run --release -p noborder-net --example latency
 
   build-app:
     strategy:
@@ -34,6 +37,9 @@ jobs:
       group: ${{ startsWith(matrix.os, 'macos') && 'macos-runner' || format('{0}-{1}', github.run_id, matrix.os) }}
     env:
       MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
+      # With an Apple Developer ID certificate and account, the app is notarized
+      # and opens without a warning. Without them it is signed with our own.
+      APPLE_DEVELOPER_ID_P12: ${{ secrets.APPLE_DEVELOPER_ID_P12 }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -49,10 +55,13 @@ jobs:
       # Every crate on the real OS, including the two-machine end-to-end tests.
       - name: Test
         run: cargo test --workspace
+      # Replaces the clipboard, so it only runs where nobody is using it.
+      - name: Test the real clipboard
+        run: cargo test -p noborder-clipboard -- --ignored
       # macOS ties Accessibility permission to the signing identity. Signing every
       # release with the same certificate keeps that permission across updates.
       - name: Import macOS signing certificate
-        if: startsWith(matrix.os, 'macos') && env.MACOS_CERT_P12 != ''
+        if: startsWith(matrix.os, 'macos') && env.MACOS_CERT_P12 != '' && env.APPLE_DEVELOPER_ID_P12 == ''
         env:
           MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
         run: |
@@ -67,6 +76,22 @@ jobs:
           security list-keychains -d user -s "$KEYCHAIN" $(security list-keychains -d user | tr -d '"')
           rm "$RUNNER_TEMP/cert.p12"
           echo "APPLE_SIGNING_IDENTITY=NoBorder Self-Signed" >> "$GITHUB_ENV"
+      # Tauri imports the certificate and notarizes when it finds these variables.
+      - name: Set up Apple notarization
+        if: startsWith(matrix.os, 'macos') && env.APPLE_DEVELOPER_ID_P12 != ''
+        env:
+          CERT_PASSWORD: ${{ secrets.APPLE_DEVELOPER_ID_PASSWORD }}
+          NOTARY_ID: ${{ secrets.APPLE_ID }}
+          NOTARY_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          NOTARY_TEAM: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          {
+            echo "APPLE_CERTIFICATE=$(echo "$APPLE_DEVELOPER_ID_P12" | tr -d '\n')"
+            echo "APPLE_CERTIFICATE_PASSWORD=$CERT_PASSWORD"
+            echo "APPLE_ID=$NOTARY_ID"
+            echo "APPLE_PASSWORD=$NOTARY_PASSWORD"
+            echo "APPLE_TEAM_ID=$NOTARY_TEAM"
+          } >> "$GITHUB_ENV"
       - name: Build Tauri bundle
         uses: tauri-apps/tauri-action@v0
         env:
@@ -78,7 +103,7 @@ jobs:
           releaseDraft: false
           prerelease: false
       - name: Check macOS signature
-        if: startsWith(matrix.os, 'macos') && env.MACOS_CERT_P12 != ''
+        if: startsWith(matrix.os, 'macos') && env.MACOS_CERT_P12 != '' && env.APPLE_DEVELOPER_ID_P12 == ''
         run: |
           APP="target/${{ matrix.target }}/release/bundle/macos/NoBorder.app"
           codesign --verify --deep --strict "$APP"

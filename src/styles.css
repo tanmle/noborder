@@ -675,3 +675,52 @@ input {
     transition: none !important;
   }
 }
+
+.group-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-2);
+  margin-bottom: -6px;
+}
+
+.agent-command {
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.agent-sign {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  height: 100%;
+  padding: 0 8px 0 12px;
+  background: var(--warn-panel);
+  border: 1px solid var(--warn);
+}
+
+.agent-sign-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.dot.is-agent {
+  background: var(--warn);
+  border-color: var(--warn);
+}
+
+.group > .row-sub:first-child {
+  padding-top: 10px;
+}
+
+.setting > .setting-label {
+  flex: 1;
+}
+
+.screen-meta > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
