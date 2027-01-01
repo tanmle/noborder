@@ -126,6 +126,8 @@ export interface DashboardState {
   peers: PeerStatus[];
   trusted_peer_ids: string[];
   pending_pairs: PendingPair[];
+  /** The machine whose mouse and keyboard are on this one right now. */
+  controlled_by: string | null;
   settings: AppSettings;
   agent: AgentState;
   /** Something that did not go as expected, until it is dismissed. */

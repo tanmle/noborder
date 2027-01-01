@@ -25,6 +25,13 @@ function describeStatus(state: DashboardState) {
       detail: `Mouse and keyboard are on ${active.name}. Press Ctrl+Alt+Esc to bring them back.`,
     };
   }
+  if (state.controlled_by) {
+    return {
+      tone: "on",
+      title: `${state.controlled_by} is using this machine`,
+      detail: `While its pointer is here, this machine's own pointer stays on this screen. To take over, wait until ${state.controlled_by} is idle, then move this mouse.`,
+    };
+  }
   if (!connected.length) {
     return {
       tone: "off",

@@ -21,6 +21,7 @@ use crate::tls::{make_client_config, make_server_config, peer_fingerprint, Finge
 pub const DEFAULT_PORT: u16 = 29483;
 const USER_DISCONNECT: &[u8] = b"user_disconnect";
 const APP_QUIT: &[u8] = b"quit";
+const REPLACED: &[u8] = b"replaced";
 const MAX_FRAME: usize = 64 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 /// Covers the time humans need to compare codes and click "Allow".
@@ -247,8 +248,10 @@ impl NetNode {
 
     /// Closes the connection and tells the other side it was intentional.
     pub fn disconnect_peer(&self, peer_id: PeerId) {
-        let link = self.inner.links.write().remove(&peer_id);
-        if let Some(link) = link {
+        // Events are sent while the links are locked, here and wherever a link
+        // changes, so they reach the listener in the order the links changed.
+        let mut links = self.inner.links.write();
+        if let Some(link) = links.remove(&peer_id) {
             link.conn.close(0u32.into(), USER_DISCONNECT);
             let _ = self.inner.events_tx.send(NetEvent::PeerDisconnected {
                 peer_id,
@@ -655,25 +658,27 @@ impl NetNode {
             let _ = send.finish();
         });
 
-        // Replacing an older link drops its sender, which gracefully ends that
-        // writer. The old connection is left open: the peer may still be using
-        // it, and its readers keep delivering whatever arrives on it.
-        self.inner.links.write().insert(
-            peer_id,
-            PeerLink {
+        {
+            let mut links = self.inner.links.write();
+            let link = PeerLink {
                 conn: conn.clone(),
                 ctrl_tx,
                 last_heard: Arc::clone(&last_heard),
-            },
-        );
-
-        let _ = self.inner.events_tx.send(NetEvent::PeerConnected {
-            peer_id,
-            name,
-            os,
-            displays,
-            addr,
-        });
+            };
+            // A newer link takes over and the older one is closed. Left open, it
+            // would linger unseen: what was sent on it may never have arrived,
+            // and a later disconnect would only reach one of the two.
+            if let Some(old) = links.insert(peer_id, link) {
+                old.conn.close(0u32.into(), REPLACED);
+            }
+            let _ = self.inner.events_tx.send(NetEvent::PeerConnected {
+                peer_id,
+                name,
+                os,
+                displays,
+                addr,
+            });
+        }
 
         // Datagram reader.
         let events_dg = self.inner.events_tx.clone();
@@ -713,16 +718,9 @@ impl NetNode {
                 Some(ConnectionError::ApplicationClosed(ref c)) if c.reason.as_ref() == USER_DISCONNECT
             );
             let conn_id = conn.stable_id();
-            let was_current = {
-                let mut links = inner.links.write();
-                if links.get(&peer_id).map(|l| l.conn.stable_id()) == Some(conn_id) {
-                    links.remove(&peer_id);
-                    true
-                } else {
-                    false
-                }
-            };
-            if was_current {
+            let mut links = inner.links.write();
+            if links.get(&peer_id).map(|l| l.conn.stable_id()) == Some(conn_id) {
+                links.remove(&peer_id);
                 let _ = inner.events_tx.send(NetEvent::PeerDisconnected {
                     peer_id,
                     user_initiated,

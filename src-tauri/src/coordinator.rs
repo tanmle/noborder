@@ -41,6 +41,11 @@ const WATCH_INTERVAL: Duration = Duration::from_millis(100);
 /// ...and how long it may stay silent before the mouse and keyboard come home.
 /// Wi-Fi hiccups are shorter; waiting for the connection to time out takes 15 s.
 const SILENCE_LIMIT: Duration = Duration::from_millis(800);
+/// While another machine uses this one, this one's own pointer stays on its
+/// screen. Once that machine has sent nothing for this long...
+const TAKE_BACK_AFTER: Duration = Duration::from_secs(3);
+/// ...moving the local mouse this far (more than a nudge) takes the machine back.
+const TAKE_BACK_DISTANCE: f32 = 150.0;
 /// Waits between attempts to get a dropped trusted peer back (about 5 minutes
 /// in total; after that, discovery reconnects when the peer shows up again).
 const RECONNECT_DELAYS_SECS: [u64; 11] = [1, 2, 4, 8, 15, 30, 30, 30, 60, 60, 60];
@@ -190,6 +195,8 @@ pub struct DashboardStateDto {
     pub agent: AgentDto,
     /// Something that did not go as the user expects, until they dismiss it.
     pub notice: Option<String>,
+    /// The machine whose mouse and keyboard are on this one right now.
+    pub controlled_by: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -235,6 +242,14 @@ struct PeerInfo {
     addr: SocketAddr,
 }
 
+/// Another machine's mouse and keyboard are on this one.
+struct Controlled {
+    by: PeerId,
+    last_input: Instant,
+    /// How far the local mouse has moved since `by` went quiet.
+    local_push: f32,
+}
+
 pub struct Coordinator {
     pub(crate) self_id: PeerId,
     pub(crate) platform: Arc<dyn Platform>,
@@ -271,7 +286,7 @@ pub struct Coordinator {
     agent_port: u16,
     mcp: Mutex<Option<McpServer>>,
     swallow_local: Arc<AtomicBool>,
-    remote_controlled: AtomicBool,
+    controlled: Mutex<Option<Controlled>>,
     /// When control last moved to a peer, from which its silence is counted.
     entered_at: Mutex<Instant>,
     /// Connected peers that stopped answering. Control does not move to them.
@@ -400,7 +415,7 @@ impl Coordinator {
             agent_port,
             mcp: Mutex::new(None),
             swallow_local,
-            remote_controlled: AtomicBool::new(false),
+            controlled: Mutex::new(None),
             entered_at: Mutex::new(Instant::now()),
             unresponsive: Mutex::new(HashSet::new()),
             pointer_seq: Mutex::new(HashMap::new()),
@@ -517,6 +532,11 @@ impl Coordinator {
             });
             (nodes.collect(), layout.switch_order())
         };
+        let controlled_by = self.controlled.lock().as_ref().map(|c| c.by);
+        let controlled_by = controlled_by.map(|by| {
+            let announced = self.peers.read().get(&by).map_or_else(|| "Another machine".into(), |p| p.name.clone());
+            named(by.0, &announced)
+        });
         let ids = |ids: &mut dyn Iterator<Item = Uuid>| ids.map(|id| id.to_string()).collect();
         let agent = AgentDto {
             url: self.mcp.lock().as_ref().map(McpServer::url),
@@ -543,6 +563,7 @@ impl Coordinator {
             settings,
             agent,
             notice: self.notice.lock().clone(),
+            controlled_by,
         }
     }
 
@@ -891,13 +912,60 @@ impl Coordinator {
             let since_entered = self.entered_at.lock().elapsed();
             let silence = self.net.silent_for(active).map_or(Duration::ZERO, |s| s.min(since_entered));
             if silence > SILENCE_LIMIT {
-                warn!("The controlled machine went silent; taking input back");
+                warn!("{} went silent; taking input back", self.name_of(active));
                 self.unresponsive.lock().insert(active);
                 self.return_home(self.home_center());
                 self.state_changed();
             }
         }
         controlling || !self.unresponsive.lock().is_empty()
+    }
+
+    /// Whether another machine is using this one, so that the local pointer
+    /// stays on this screen. Someone who really moves the local mouse while
+    /// that machine is quiet takes this one back, and sends the other home.
+    fn held_by_remote(&self, moved: f32) -> bool {
+        let by = {
+            let mut controlled = self.controlled.lock();
+            let Some(c) = controlled.as_mut() else {
+                return false;
+            };
+            if c.last_input.elapsed() < TAKE_BACK_AFTER {
+                c.local_push = 0.0;
+                return true;
+            }
+            c.local_push += moved;
+            if c.local_push < TAKE_BACK_DISTANCE {
+                return true;
+            }
+            let by = c.by;
+            *controlled = None;
+            by
+        };
+        info!("Taken back from {}, which had gone quiet", self.name_of(by));
+        self.platform.release_modifiers();
+        self.platform.release_buttons();
+        // Brings its mouse and keyboard home if they are still here.
+        let _ = self.net.send_control(by, ControlPacket::LeaveScreen);
+        self.state_changed();
+        false
+    }
+
+    fn note_remote_input(&self, from: PeerId) {
+        if let Some(c) = self.controlled.lock().as_mut().filter(|c| c.by == from) {
+            c.last_input = Instant::now();
+            c.local_push = 0.0;
+        }
+    }
+
+    /// False if `peer` was not the one using this machine.
+    fn stop_being_controlled_by(&self, peer: PeerId) -> bool {
+        let mut controlled = self.controlled.lock();
+        let was = controlled.as_ref().is_some_and(|c| c.by == peer);
+        if was {
+            *controlled = None;
+        }
+        was
     }
 
     fn home_center(&self) -> Option<(f32, f32)> {
@@ -1008,9 +1076,9 @@ impl Coordinator {
 
         match ev {
             LocalInputEvent::MouseMove { x, y, dx, dy } => {
-                let stays_here = self.settings.read().lock_to_current_screen
-                    || self.remote_controlled.load(Ordering::Relaxed);
-                if stays_here && !is_remote {
+                if !is_remote
+                    && (self.settings.read().lock_to_current_screen || self.held_by_remote(dx.hypot(dy)))
+                {
                     return;
                 }
                 let buttons_down = self.buttons_mask.load(Ordering::Relaxed) != 0;
@@ -1131,9 +1199,21 @@ impl Coordinator {
                 displays,
                 addr,
             } => {
+                info!("Connected to {name} at {addr}");
                 self.manually_disconnected.write().remove(&peer_id);
                 // A restarted peer counts from the beginning again.
                 self.pointer_seq.lock().remove(&peer_id);
+                // This may be a new link taking over from one that died unnoticed.
+                // What was said on the old one may be lost, so nobody is on
+                // anybody's screen until they cross again.
+                if self.router.read().active() == peer_id {
+                    self.return_home(None);
+                }
+                if self.stop_being_controlled_by(peer_id) {
+                    self.platform.release_modifiers();
+                    self.platform.release_buttons();
+                }
+                self.unresponsive.lock().remove(&peer_id);
                 let position = self.positions.read().get(&peer_id.0).copied();
                 let in_pixels = self.pixel_offsets.lock().remove(&peer_id.0);
                 let saved_offset = position.or(in_pixels);
@@ -1180,13 +1260,14 @@ impl Coordinator {
                 peer_id,
                 user_initiated,
             } => {
+                info!("Disconnected from {} (asked for: {user_initiated})", self.name_of(peer_id));
                 if user_initiated {
                     self.manually_disconnected.write().insert(peer_id);
                 }
                 if self.router.read().active() == peer_id {
                     self.return_home(None);
                 }
-                if self.remote_controlled.swap(false, Ordering::Relaxed) {
+                if self.stop_being_controlled_by(peer_id) {
                     self.platform.release_modifiers();
                     self.platform.release_buttons();
                 }
@@ -1207,11 +1288,13 @@ impl Coordinator {
                 match packet {
                     DatagramPacket::MouseMoveAbs { seq, x, y } => {
                         if self.is_newest_pointer(from, seq) {
+                            self.note_remote_input(from);
                             self.note_user_input(None);
                             self.platform.move_cursor(x, y);
                         }
                     }
                     DatagramPacket::MouseScroll { dx, dy, is_pixel, .. } => {
+                        self.note_remote_input(from);
                         self.platform.scroll(dx, dy, is_pixel)
                     }
                     DatagramPacket::Ping | DatagramPacket::Pong => {}
@@ -1220,14 +1303,16 @@ impl Coordinator {
             }
             NetEvent::Control { from, packet } => match packet {
                 ControlPacket::EnterScreen { x, y, .. } => {
-                    self.remote_controlled.store(true, Ordering::Relaxed);
+                    info!("{} moved its mouse and keyboard here", self.name_of(from));
+                    *self.controlled.lock() =
+                        Some(Controlled { by: from, last_input: Instant::now(), local_push: 0.0 });
                     self.note_user_input(None);
                     self.platform.release_modifiers();
                     self.platform.move_cursor(x, y);
-                    return;
                 }
                 ControlPacket::LeaveScreen => {
-                    self.remote_controlled.store(false, Ordering::Relaxed);
+                    info!("{} took its mouse and keyboard away", self.name_of(from));
+                    self.stop_being_controlled_by(from);
                     if self.router.read().active() == from {
                         self.return_home(None);
                     }
@@ -1258,6 +1343,7 @@ impl Coordinator {
                     // Marks older motion as outdated. If newer motion was already
                     // applied, the next packet puts the cursor back there.
                     self.is_newest_pointer(from, seq);
+                    self.note_remote_input(from);
                     self.note_user_input(None);
                     self.platform.move_cursor(x, y);
                     self.platform.mouse_button(button, pressed);
@@ -1269,6 +1355,7 @@ impl Coordinator {
                     modifiers,
                     source_os,
                 } => {
+                    self.note_remote_input(from);
                     self.note_user_input(None);
                     let swap = self.settings.read().swap_cmd_ctrl;
                     let (key, modifiers) =

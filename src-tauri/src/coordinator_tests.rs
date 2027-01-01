@@ -807,6 +807,73 @@ fn input_comes_home_within_a_second_when_the_controlled_machine_goes_silent() {
 }
 
 #[test]
+fn a_link_that_replaces_a_dead_one_leaves_nobody_stuck_on_the_other_screen() {
+    run(async {
+        let (a, b) = (Machine::start().await, Machine::start().await);
+        let cable = Cable::to(b.addr()).await;
+        pair_through(cable.addr, &a, &b).await;
+        cross_to(&a, &b).await;
+        eventually("B to know A is using it", || b.coord.snapshot().controlled_by.is_some()).await;
+
+        // A's goodbye is lost with the connection, and A is back on another
+        // route before B has noticed that the old one is dead.
+        cable.cut.store(true, Ordering::Relaxed);
+        eventually("A to come home", || !a.os.swallowing()).await;
+        a.coord.pair_with_peer(b.addr(), None).await.unwrap();
+        eventually("B to be its own again", || b.coord.snapshot().controlled_by.is_none()).await;
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        b.mouse(0.0, 540.0, -4.0, 0.0);
+        eventually("B's pointer to cross to A", || b.controls(&a)).await;
+    });
+}
+
+#[test]
+fn disconnecting_is_noticed_by_both_even_after_a_link_was_replaced() {
+    run(async {
+        let (a, b) = (Machine::start().await, Machine::start().await);
+        pair(&a, &b).await;
+        // Both dial, as they do when each sees the other come back.
+        b.coord.pair_with_peer(a.addr(), None).await.unwrap();
+        settle().await;
+        assert!(a.coord.snapshot().peers.len() == 1 && b.coord.snapshot().peers.len() == 1);
+
+        a.coord.disconnect_peer(b.id());
+        eventually("both to show the other as gone", || {
+            a.coord.snapshot().peers.is_empty() && b.coord.snapshot().peers.is_empty()
+        })
+        .await;
+    });
+}
+
+#[test]
+fn the_local_mouse_takes_the_machine_back_from_a_controller_gone_quiet() {
+    run(async {
+        let (a, b) = (Machine::start().await, Machine::start().await);
+        pair(&a, &b).await;
+        cross_to(&a, &b).await;
+        eventually("B to know A is using it", || b.coord.snapshot().controlled_by.is_some()).await;
+
+        // While A is at work, B's own mouse (a nudge of the desk) changes nothing.
+        b.mouse(500.0, 540.0, -400.0, 0.0);
+        settle().await;
+        assert!(a.controls(&b) && b.coord.snapshot().controlled_by.is_some());
+
+        tokio::time::sleep(TAKE_BACK_AFTER).await;
+        b.mouse(500.0, 540.0, -10.0, 0.0);
+        settle().await;
+        assert!(a.controls(&b), "a nudge is not someone sitting down at B");
+        b.mouse(400.0, 540.0, -200.0, 0.0);
+        eventually("A's mouse and keyboard to go home", || !a.os.swallowing() && !a.controls(&b)).await;
+        assert!(b.coord.snapshot().controlled_by.is_none());
+
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        b.mouse(0.0, 540.0, -4.0, 0.0);
+        eventually("B's pointer to cross to A", || b.controls(&a)).await;
+    });
+}
+
+#[test]
 fn a_click_lands_where_the_cursor_is_even_if_motion_was_lost_or_late() {
     run(async {
         let (a, b) = (Machine::start().await, Machine::start().await);

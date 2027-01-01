@@ -287,6 +287,25 @@ fn state_dir() -> PathBuf {
     })
 }
 
+/// An installed app has no console, so what happened is also kept in
+/// `noborder.log` next to the settings, with the previous run's in `.old`.
+fn start_logging() {
+    use tracing_subscriber::fmt::writer::MakeWriterExt;
+
+    const KEPT_BYTES: u64 = 2 * 1024 * 1024;
+    let dir = state_dir();
+    let path = dir.join("noborder.log");
+    let _ = std::fs::create_dir_all(&dir);
+    if std::fs::metadata(&path).is_ok_and(|log| log.len() > KEPT_BYTES) {
+        let _ = std::fs::rename(&path, dir.join("noborder.log.old"));
+    }
+    let logs = tracing_subscriber::fmt().with_env_filter("info,noborder=debug");
+    match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+        Ok(file) => logs.with_ansi(false).with_writer(Mutex::new(file).and(std::io::stderr)).init(),
+        Err(_) => logs.init(),
+    }
+}
+
 fn start_coordinator(app: &AppHandle) -> anyhow::Result<Arc<Coordinator>> {
     let data_dir = separate_data_dir();
     let in_data_dir = |name: &str| data_dir.as_ref().map(|dir| dir.join(name));
@@ -348,9 +367,7 @@ pub fn run() {
     if send_to::run_command(&state_dir()) {
         return;
     }
-    tracing_subscriber::fmt()
-        .with_env_filter("info,noborder=debug")
-        .init();
+    start_logging();
 
     tauri::Builder::default()
         .plugin(tauri_plugin_notification::init())
